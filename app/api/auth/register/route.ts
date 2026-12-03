@@ -5,11 +5,27 @@ import { registerUser, AuthError } from '@/lib/auth'
 export async function POST(request: Request) {
   try {
     const body = await request.json()
-    const { email, password, role, location_id, businessData, creatorData } = body
+    const {
+      email,
+      password,
+      role,
+      location_id,
+      accept_terms,
+      acceptTerms,
+      businessData,
+      creatorData,
+    } = body
 
     if (!email || !password || !role) {
       return NextResponse.json(
         { success: false, error: 'Email, password, and role are required.' },
+        { status: 400 }
+      )
+    }
+
+    if (accept_terms !== true && acceptTerms !== true) {
+      return NextResponse.json(
+        { success: false, error: 'You must accept the platform guidelines and terms to register.' },
         { status: 400 }
       )
     }
@@ -33,6 +49,7 @@ export async function POST(request: Request) {
       password,
       role,
       location_id,
+      accept_terms: accept_terms === true || acceptTerms === true,
       businessData,
       creatorData,
     })

@@ -1,13 +1,12 @@
 export const dynamic = 'force-dynamic'
 import { NextResponse } from 'next/server'
-import { getSession } from '@/lib/auth'
+import { AuthError, getSession } from '@/lib/auth'
+import { extractTokenFromRequest } from '@/lib/api-auth'
 
 export async function GET(request: Request) {
   try {
-    const authHeader = request.headers.get('authorization')
-    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined
-
-    const sessionData = await getSession(bearerToken)
+    const token = extractTokenFromRequest(request)
+    const sessionData = await getSession(token)
     if (!sessionData) {
       return NextResponse.json({ authenticated: false, user: null, profile: null })
     }
@@ -20,7 +19,19 @@ export async function GET(request: Request) {
       creator_id: sessionData.creatorId,
       business_id: sessionData.businessId,
     })
-  } catch {
+  } catch (err) {
+    if (err instanceof AuthError && err.status === 403) {
+      return NextResponse.json(
+        {
+          authenticated: false,
+          success: false,
+          restricted: true,
+          error: err.message,
+          data: err.details || null,
+        },
+        { status: 403 }
+      )
+    }
     return NextResponse.json({ authenticated: false, user: null, profile: null })
   }
 }

@@ -18,6 +18,7 @@ import {
     List,
     MapPin,
     Play,
+    Send,
     ShieldCheck,
     SlidersHorizontal,
     Sun,
@@ -28,6 +29,8 @@ import {
     AlertCircle,
     RefreshCw,
 } from 'lucide-react'
+
+import { BookingBriefDialog, BookingCreatorOption } from '@/components/requests/booking-brief-dialog'
 
 export interface CreatorItem {
     id: number | string
@@ -93,6 +96,7 @@ function DiscoverViewContent() {
     const [totalPages, setTotalPages] = useState<number>(1)
     const [loading, setLoading] = useState(true)
     const [error, setError] = useState<string | null>(null)
+    const [bookingCreator, setBookingCreator] = useState<BookingCreatorOption | null>(null)
 
     const [categories, setCategories] = useState<string[]>([
         'Food & Beach Dining',
@@ -833,19 +837,35 @@ function DiscoverViewContent() {
                                         </div>
 
                                         <div className="p-5 pt-0 flex items-center gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={() =>
+                                                    setBookingCreator({
+                                                        creator_id: creator.creator_id,
+                                                        full_name: creator.name,
+                                                        location: creator.location,
+                                                        min_paid_rate: creator.startingRateNum,
+                                                        accepts_barter: creator.accepts_barter,
+                                                    })
+                                                }
+                                                className="flex-1 bg-primary hover:bg-primary/90 text-primary-foreground font-semibold text-xs py-2.5 flex items-center justify-center gap-1.5 transition-colors rounded-none cursor-pointer shadow-sm"
+                                            >
+                                                <Send className="size-3.5" />
+                                                <span>Book Brief</span>
+                                            </button>
+
                                             <Link
                                                 href={`/business/creators/${creator.id}`}
-                                                className="flex-1 bg-primary hover:bg-primary/90 text-primary-foreground font-medium text-xs py-2.5 flex items-center justify-center gap-1.5 transition-colors rounded-sm cursor-pointer shadow-sm"
+                                                className="border border-border bg-background hover:bg-muted text-foreground font-semibold text-xs px-3 py-2.5 flex items-center justify-center transition-colors rounded-none"
                                             >
-                                                <span>View Profile &amp; Book</span>
-                                                <span className="text-[11px]">&nearr;</span>
+                                                <span>Profile</span>
                                             </Link>
 
                                             <button
                                                 type="button"
                                                 onClick={() => toggleShortlist(Number(creator.id))}
                                                 aria-label={isShortlisted ? 'Remove from shortlist' : 'Shortlist creator'}
-                                                className={`size-10 border flex items-center justify-center cursor-pointer transition-colors shrink-0 rounded-sm ${
+                                                className={`size-10 border flex items-center justify-center cursor-pointer transition-colors shrink-0 rounded-none ${
                                                     isShortlisted
                                                         ? 'bg-primary text-primary-foreground border-primary'
                                                         : 'border-border bg-background hover:bg-muted text-muted-foreground hover:text-primary hover:border-primary/50'
@@ -905,6 +925,12 @@ function DiscoverViewContent() {
                     </>
                 )}
             </main>
+
+            <BookingBriefDialog
+                open={Boolean(bookingCreator)}
+                onClose={() => setBookingCreator(null)}
+                fixedCreator={bookingCreator}
+            />
         </div>
     )
 }

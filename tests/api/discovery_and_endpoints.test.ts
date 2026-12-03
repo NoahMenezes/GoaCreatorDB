@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test'
 import { query, closePool } from '@/lib/db'
+import { resetApiTestDatabase } from '@/tests/helpers/test-db'
 import { loginUser, registerUser, setTestSessionToken, clearAllRateLimits } from '@/lib/auth'
 
 // Route Handlers
@@ -23,52 +24,17 @@ describe('Discovery, Views, Privacy & Ownership API Suite', () => {
   let demoBizToken: string
   let demoCreatorToken: string
   let secondCreatorToken: string
-  let secondCreatorUserId: number
   let secondCreatorId: number
   let secondCreatorAccountId: number
 
-  let testBizId: number
   let testCreatorId: number
   let testValidLocationId: number
   let testPendingRequestId: number
   let testAcceptedRequestId: number
 
   beforeAll(async () => {
-    // 0. Ensure clean state
-    await query(`
-      DELETE FROM reviews WHERE request_id IN (
-        SELECT request_id FROM collaboration_requests WHERE creator_id IN (
-          SELECT creator_id FROM creators WHERE user_id IN (
-            SELECT user_id FROM users WHERE email = 'second_creator@discoverytest.com'
-          )
-        )
-      );
-      DELETE FROM collaboration_requests WHERE creator_id IN (
-        SELECT creator_id FROM creators WHERE user_id IN (
-          SELECT user_id FROM users WHERE email = 'second_creator@discoverytest.com'
-        )
-      );
-      DELETE FROM creator_metrics WHERE account_id IN (
-        SELECT account_id FROM social_accounts WHERE creator_id IN (
-          SELECT creator_id FROM creators WHERE user_id IN (
-            SELECT user_id FROM users WHERE email = 'second_creator@discoverytest.com'
-          )
-        )
-      );
-      DELETE FROM social_accounts WHERE creator_id IN (
-        SELECT creator_id FROM creators WHERE user_id IN (
-          SELECT user_id FROM users WHERE email = 'second_creator@discoverytest.com'
-        )
-      );
-      DELETE FROM creator_categories WHERE creator_id IN (
-        SELECT creator_id FROM creators WHERE user_id IN (
-          SELECT user_id FROM users WHERE email = 'second_creator@discoverytest.com'
-        )
-      );
-      DELETE FROM sessions WHERE user_id IN (SELECT user_id FROM users WHERE email = 'second_creator@discoverytest.com');
-      DELETE FROM creators WHERE user_id IN (SELECT user_id FROM users WHERE email = 'second_creator@discoverytest.com');
-      DELETE FROM users WHERE email = 'second_creator@discoverytest.com';
-    `)
+    clearAllRateLimits()
+    await resetApiTestDatabase()
 
     // 1. Fetch valid reference IDs
     const locRes = await query<{ location_id: number }>('SELECT location_id FROM locations LIMIT 1')
@@ -77,7 +43,6 @@ describe('Discovery, Views, Privacy & Ownership API Suite', () => {
     // 2. Login demo business and demo creator
     const bizLogin = await loginUser('palmeira@goaconnect.in', 'business123')
     demoBizToken = bizLogin.token
-    testBizId = (bizLogin.profile as { business_id: number }).business_id
 
     const creatorLogin = await loginUser('rahul@goaconnect.in', 'creator123')
     demoCreatorToken = creatorLogin.token
@@ -89,6 +54,7 @@ describe('Discovery, Views, Privacy & Ownership API Suite', () => {
       password: 'password123',
       role: 'creator',
       location_id: testValidLocationId,
+      accept_terms: true,
       creatorData: {
         full_name: 'Second Creator For Test',
         bio: 'Second creator test bio',
@@ -96,7 +62,6 @@ describe('Discovery, Views, Privacy & Ownership API Suite', () => {
       },
     })
     secondCreatorToken = regRes.token
-    secondCreatorUserId = regRes.user.user_id
     secondCreatorId = (regRes.profile as { creator_id: number }).creator_id
 
     // Create a social account for second creator
@@ -108,54 +73,38 @@ describe('Discovery, Views, Privacy & Ownership API Suite', () => {
     )
     secondCreatorAccountId = saRes.rows[0].account_id
 
-    // 4. Create collaboration requests for privacy testing (one pending, one accepted)
-    // Pending request:
+    // 4. Create managed collaboration requests via PL/pgSQL functions for privacy testing
     const req1 = await query<{ request_id: number }>(
-      `INSERT INTO collaboration_requests (
-         business_id, creator_id, collab_type, offered_amount, deliverables, deadline, status
-       ) VALUES ($1, $2, 'paid', 8000, '1 Reel + 1 Story', CURRENT_DATE + INTERVAL '10 days', 'pending')
-       RETURNING request_id`,
-      [testBizId, secondCreatorId]
+      `SELECT request_id FROM fn_create_campaign_request($1, $2, 'paid', 8000, 'Privacy test pending', 'Msg', 'Standard terms', '2026-12-v1', $3::jsonb)`,
+      [
+        bizLogin.user.user_id,
+        secondCreatorId,
+        JSON.stringify([
+          { item_type: 'reel', platform: 'instagram', description: 'Reel 1', sort_order: 1 },
+        ]),
+      ]
     )
     testPendingRequestId = req1.rows[0].request_id
 
-    // Accepted request (must insert as pending, then update to accepted to satisfy trigger guard)
     const req2 = await query<{ request_id: number }>(
-      `INSERT INTO collaboration_requests (
-         business_id, creator_id, collab_type, offered_amount, deliverables, deadline, status
-       ) VALUES ($1, $2, 'paid', 12000, '2 Feed Posts', CURRENT_DATE + INTERVAL '14 days', 'pending')
-       RETURNING request_id`,
-      [testBizId, testCreatorId]
+      `SELECT request_id FROM fn_create_campaign_request($1, $2, 'paid', 12000, 'Privacy test accepted', 'Msg', 'Standard terms', '2026-12-v1', $3::jsonb)`,
+      [
+        bizLogin.user.user_id,
+        testCreatorId,
+        JSON.stringify([
+          { item_type: 'post', platform: 'instagram', description: 'Feed Post', sort_order: 1 },
+        ]),
+      ]
     )
     testAcceptedRequestId = req2.rows[0].request_id
-    await query(
-      `UPDATE collaboration_requests
-       SET status = 'accepted', responded_at = NOW()
-       WHERE request_id = $1`,
-      [testAcceptedRequestId]
-    )
-  })
+    await query('SELECT fn_sign_agreement($1, $2)', [
+      testAcceptedRequestId,
+      creatorLogin.user.user_id,
+    ])
+  }, 30000)
 
   afterAll(async () => {
     setTestSessionToken(null)
-    // Clean up test data created in this suite
-    const reqIds = [testPendingRequestId, testAcceptedRequestId].filter(Boolean)
-    if (reqIds.length > 0) {
-      await query('DELETE FROM reviews WHERE request_id = ANY($1)', [reqIds])
-      await query('DELETE FROM collaboration_requests WHERE request_id = ANY($1)', [reqIds])
-    }
-    if (secondCreatorAccountId) {
-      await query('DELETE FROM creator_metrics WHERE account_id = $1', [secondCreatorAccountId])
-      await query('DELETE FROM social_accounts WHERE account_id = $1', [secondCreatorAccountId])
-    }
-    if (secondCreatorId) {
-      await query('DELETE FROM creator_categories WHERE creator_id = $1', [secondCreatorId])
-    }
-    if (secondCreatorUserId) {
-      await query('DELETE FROM sessions WHERE user_id = $1', [secondCreatorUserId])
-      await query('DELETE FROM creators WHERE user_id = $1', [secondCreatorUserId])
-      await query('DELETE FROM users WHERE user_id = $1', [secondCreatorUserId])
-    }
     clearAllRateLimits()
     await closePool()
   })

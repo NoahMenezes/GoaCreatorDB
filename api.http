@@ -53,6 +53,7 @@ Content-Type: {{contentType}}
   "email": "newbeachshack@goaconnect.in",
   "password": "SecurePassword123!",
   "role": "business",
+  "accept_terms": true,
   "business_name": "Curlies Beach Lounge",
   "industry": "Hospitality & Dining",
   "description": "Iconic beach lounge and music venue overlooking South Anjuna beach.",
@@ -69,6 +70,7 @@ Content-Type: {{contentType}}
   "email": "newcreator@goaconnect.in",
   "password": "SecurePassword123!",
   "role": "creator",
+  "accept_terms": true,
   "full_name": "Aarav Deshmukh",
   "bio": "Cinematographer capturing sunset surf culture and luxury stays across Goa.",
   "location_id": 3,
@@ -187,6 +189,9 @@ Content-Type: {{contentType}}
   "all": true
 }
 
+### 3.7 Get Current User Standing (Warnings, Active Restrictions, Unpaid Penalties)
+GET {{baseUrl}}/api/account/standing
+
 # ==============================================================================
 # 4. SOCIAL ACCOUNTS & METRIC SYNCHRONIZATION
 # ==============================================================================
@@ -252,10 +257,11 @@ Content-Type: {{contentType}}
 DELETE {{baseUrl}}/api/shortlist/1
 
 # ==============================================================================
-# 6. COLLABORATION REQUESTS & LIFECYCLE STATE MACHINE
+# 6. MANAGED CAMPAIGN WORKFLOW, AGREEMENTS, DEADLINES, DELIVERABLES & DISPUTES
 # ==============================================================================
 
-### 6.1 Create Collaboration Request (Role: business)
+### 6.1 Create Managed Campaign Booking + Agreement v1 (Role: business)
+# Calls fn_create_campaign_request(); deadline is omitted/null until signed
 POST {{baseUrl}}/api/requests
 Content-Type: {{contentType}}
 
@@ -263,28 +269,116 @@ Content-Type: {{contentType}}
   "creator_id": 1,
   "collab_type": "hybrid",
   "offered_amount": 15000,
-  "deliverables": "1 Dedicated Instagram Reel (60s), 3 High-Res Story Frames with Location Tag",
-  "message": "Hi Rahul, we would love to host you for our new monsoon seafood tasting menu.",
-  "deadline": "2026-12-31"
+  "offer_details": "Complimentary 4-course coastal dinner + INR 15,000 fee",
+  "message": "Hi Rahul, we would love to host you for our monsoon tasting campaign.",
+  "terms_text": "Creator retains raw footage rights; business receives perpetual social repost rights with credit.",
+  "guidelines_version": "2026-12-v1",
+  "guidelines_accepted": true,
+  "items": [
+    {
+      "item_type": "reel",
+      "platform": "instagram",
+      "description": "60s dedicated food tasting Reel with location tag"
+    },
+    {
+      "item_type": "video",
+      "platform": "youtube",
+      "description": "YouTube Short kitchen behind-the-scenes clip"
+    }
+  ]
 }
 
-### 6.2 List Collaboration Requests (Role-Scoped & Paginated)
+### 6.2 List Collaboration Requests with Progress Summary (Role-Scoped & Paginated)
 GET {{baseUrl}}/api/requests?status=pending&page=1&limit=10
 
-### 6.3 Get Request Detail by ID
+### 6.3 Get Campaign Detail (Request, Agreement History, Items+Submissions, Timeline, Stages, Disputes)
+# Reveals business contact_phone only when status IN ('accepted', 'disputed', 'completed')
 GET {{baseUrl}}/api/requests/1
 
-### 6.4 Creator Action: Accept Request (pending -> accepted)
-# Triggers fn_accept_collaboration() and creates audit log
+### 6.4 List Agreement Versions & Items for Request
+GET {{baseUrl}}/api/requests/1/agreements
+
+### 6.5 Creator Requests Changes on Active Agreement (pending -> changes_requested)
+POST {{baseUrl}}/api/requests/1/agreements/request-changes
+Content-Type: {{contentType}}
+
+{
+  "change_note": "Please adjust offered_amount to 18000 and add one launch Story item."
+}
+
+### 6.6 Business Revises Agreement (supersedes v1 -> creates proposed v2)
+POST {{baseUrl}}/api/requests/1/agreements
+Content-Type: {{contentType}}
+
+{
+  "collab_type": "paid",
+  "offered_amount": 18000,
+  "terms_text": "Revised terms v2: INR 18,000 fee; 30-day exclusivity on Goan dining reels.",
+  "guidelines_version": "2026-12-v1",
+  "items": [
+    {
+      "item_type": "reel",
+      "platform": "instagram",
+      "description": "60s dedicated food tasting Reel"
+    },
+    {
+      "item_type": "story",
+      "platform": "instagram",
+      "description": "Launch day Story frame with booking link"
+    }
+  ]
+}
+
+### 6.7 Creator Action: Sign Agreement (pending -> accepted)
 PATCH {{baseUrl}}/api/requests/1
 Content-Type: {{contentType}}
 
 {
-  "action": "accept"
+  "action": "sign"
 }
 
-### 6.5 Business Action: Complete Request (accepted -> completed)
-# Triggers fn_complete_collaboration() and unlocks review eligibility
+### 6.8 Business Action: Set Post-Signature Deadline (Asia/Kolkata, one-time)
+POST {{baseUrl}}/api/requests/1/deadline
+Content-Type: {{contentType}}
+
+{
+  "deadline": "2026-12-31"
+}
+
+### 6.9 List Deliverable Submissions Grouped by Agreement Items
+GET {{baseUrl}}/api/requests/1/submissions
+
+### 6.10 Creator Action: Submit Deliverable Link (https:// matching platform domain)
+POST {{baseUrl}}/api/requests/1/submissions
+Content-Type: {{contentType}}
+
+{
+  "item_id": 1,
+  "post_url": "https://instagram.com/p/monsoon_tasting_reel_1"
+}
+
+### 6.11 Business Action: Approve Deliverable Submission
+PATCH {{baseUrl}}/api/requests/1/submissions/1
+Content-Type: {{contentType}}
+
+{
+  "decision": "approve",
+  "reviewer_note": "Great pacing and lighting!"
+}
+
+### 6.12 Business Action: Request Deliverable Revision (note required)
+PATCH {{baseUrl}}/api/requests/1/submissions/2
+Content-Type: {{contentType}}
+
+{
+  "decision": "revision_requested",
+  "reviewer_note": "Please include the booking location tag in caption."
+}
+
+### 6.13 Campaign Timeline & 7-Stage Progress Summary
+GET {{baseUrl}}/api/requests/1/timeline
+
+### 6.14 Business Action: Complete Request (accepted -> completed; requires all items approved)
 PATCH {{baseUrl}}/api/requests/1
 Content-Type: {{contentType}}
 
@@ -292,15 +386,24 @@ Content-Type: {{contentType}}
   "action": "complete"
 }
 
-### 6.6 Counterpart Action: Cancel Request (pending|accepted -> cancelled)
+### 6.15 Cancel Request (reason required when accepted; refused if deliverable submission exists)
 PATCH {{baseUrl}}/api/requests/1
 Content-Type: {{contentType}}
 
 {
-  "action": "cancel"
+  "action": "cancel",
+  "reason": "Event postponed due to monsoon weather."
 }
 
-### 6.7 Creator Action: Decline / Reject Request (pending -> rejected)
+### 6.16 Counterpart Cancel Without Fault Due to Active Block (pending | accepted)
+PATCH {{baseUrl}}/api/requests/1
+Content-Type: {{contentType}}
+
+{
+  "action": "cancel_due_to_block"
+}
+
+### 6.17 Creator Action: Reject Pending Request (pending -> rejected)
 PATCH {{baseUrl}}/api/requests/1
 Content-Type: {{contentType}}
 
@@ -308,10 +411,32 @@ Content-Type: {{contentType}}
   "action": "reject"
 }
 
-### 6.8 View Active & Completed Collaborations (from v_collaborations)
+### 6.18 Raise Dispute (accepted -> disputed, freezes deliveries/cancellations)
+POST {{baseUrl}}/api/requests/1/disputes
+Content-Type: {{contentType}}
+
+{
+  "reason": "Deliverables completed per signed agreement; review overdue beyond agreed window.",
+  "evidence_urls": [
+    "https://instagram.com/p/monsoon_tasting_reel_1"
+  ]
+}
+
+### 6.19 List Disputes for a Campaign Request
+GET {{baseUrl}}/api/requests/1/disputes
+
+### 6.20 Counterparty Responds to Open Dispute (within 72h window)
+POST {{baseUrl}}/api/disputes/1/respond
+Content-Type: {{contentType}}
+
+{
+  "statement": "We reviewed the clip and requested one caption disclosure addition per clause 2."
+}
+
+### 6.21 View Active & Disputed & Completed Collaborations (from v_collaborations)
 GET {{baseUrl}}/api/collaborations?status=completed
 
-### 6.9 Single Collaboration Details
+### 6.22 Single Collaboration Details
 GET {{baseUrl}}/api/collaborations/1
 
 # ==============================================================================
@@ -393,8 +518,49 @@ Content-Type: {{contentType}}
   "is_verified": true
 }
 
-### 8.9 Admin Delete User Account (Enforces Safeguards: Cannot Delete Last Admin)
+### 8.9 Admin Delete User Account (409 "has campaign history, use a block instead" if requests/sanctions exist)
 DELETE {{baseUrl}}/api/admin/users/999
+
+### 8.10 Admin Dispute Triage Queue (Filter: open | resolved)
+GET {{baseUrl}}/api/admin/disputes?status=open&page=1&limit=20
+
+### 8.11 Admin Dispute Full Arbitration Packet
+GET {{baseUrl}}/api/admin/disputes/1
+
+### 8.12 Admin Resolve Dispute (outcome: resume | complete | cancel; optional new_deadline on resume)
+POST {{baseUrl}}/api/admin/disputes/1/resolve
+Content-Type: {{contentType}}
+
+{
+  "outcome": "resume",
+  "faulty_user_id": 5,
+  "admin_notes": "Resuming campaign with an extended deadline after reviewing event timeline.",
+  "new_deadline": "2026-12-31"
+}
+
+### 8.13 Admin Sanctions Roster & Flagged Review Queue (needs_sanction_review first)
+GET {{baseUrl}}/api/admin/sanctions?needs_review=true
+
+### 8.14 Admin Impose Sanction (warning | temporary_block | suspension | penalty)
+POST {{baseUrl}}/api/admin/sanctions
+Content-Type: {{contentType}}
+
+{
+  "user_id": 5,
+  "sanction_type": "temporary_block",
+  "reason": "Repeated unexcused missed delivery across 4 campaigns",
+  "dispute_id": 4,
+  "ends_at": "2027-01-15T23:59:59+05:30"
+}
+
+### 8.15 Admin Lift Restriction or Settle/Waive Penalty
+PATCH {{baseUrl}}/api/admin/sanctions/1
+Content-Type: {{contentType}}
+
+{
+  "action": "lift",
+  "reason": "Appeal approved after corrective delivery"
+}
 
 ### 8.10 Admin Category Management: List Categories
 GET {{baseUrl}}/api/admin/categories

@@ -5,7 +5,6 @@ import Link from 'next/link'
 import {
     Bookmark,
     ChevronRight,
-    ExternalLink,
     Rocket,
     Send,
     ShieldCheck,
@@ -16,6 +15,14 @@ import {
     AlertCircle,
     RefreshCw,
 } from 'lucide-react'
+import {
+    CampaignSummaryLike,
+    formatIstDate,
+    getCampaignActionNeeded,
+    getStatusBadgeStyles,
+} from '@/lib/campaign-ui'
+import { AccountStandingCard } from '@/components/requests/standing-card'
+import { CompactStageProgress } from '@/components/requests/campaign-timeline'
 
 interface DashboardStats {
     active_requests?: number
@@ -30,7 +37,7 @@ interface DashboardStats {
     average_rating?: number
 }
 
-interface RequestItem {
+interface RequestItem extends CampaignSummaryLike {
     request_id: number
     creator_name: string
     creator_handle: string | null
@@ -39,7 +46,7 @@ interface RequestItem {
     collab_type: string
     offered_amount: number
     status: string
-    deadline: string
+    deadline: string | null
 }
 
 interface RecommendedCreator {
@@ -65,9 +72,10 @@ export default function BusinessDashboardPage() {
     const [recommendations, setRecommendations] = useState<RecommendedCreator[]>([])
     const [savedBookmarks, setSavedBookmarks] = useState<Record<number, boolean>>({})
     const [businessProfile, setBusinessProfile] = useState<{ name: string; location: string }>({
-        name: 'Café Palmeira (Demo Fictional)',
-        location: 'Calangute, North Goa · Verified Partner · Peak Season',
+        name: 'Business Partner',
+        location: 'Goa, India',
     })
+    const [currentUserId, setCurrentUserId] = useState<number | undefined>(undefined)
     const [loading, setLoading] = useState(true)
     const [error, setError] = useState<string | null>(null)
 
@@ -130,6 +138,7 @@ export default function BusinessDashboardPage() {
 
             if (meRes.ok) {
                 const mData = await meRes.json()
+                setCurrentUserId(mData.user?.user_id)
                 const p = mData.data?.profile
                 if (p?.business_name) {
                     setBusinessProfile({
@@ -197,13 +206,8 @@ export default function BusinessDashboardPage() {
         },
     ]
 
-    const getStatusLabel = (status: string) => {
-        if (status === 'rejected') return 'DECLINED'
-        return status.toUpperCase()
-    }
-
     return (
-        <main className="space-y-10">
+        <main className="space-y-8">
             {/* 1. Header Banner */}
             <div className="border border-border bg-card p-6 rounded-sm shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div className="space-y-1.5">
@@ -257,6 +261,9 @@ export default function BusinessDashboardPage() {
                 </div>
             ) : (
                 <>
+                    {/* ACCOUNT STANDING & POLICY ALERTS */}
+                    <AccountStandingCard role="business" />
+
                     {/* 2. Stat KPI Cards */}
                     <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                         {statCards.map((card) => {
@@ -311,22 +318,34 @@ export default function BusinessDashboardPage() {
                                 </div>
                             ) : (
                                 requests.map((row) => (
+                                row.request_id ? (
                                     <div
                                         key={row.request_id}
-                                        className="border border-border p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 hover:border-primary/50 transition-colors bg-background"
+                                        className="border border-border p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:border-primary/50 transition-colors bg-background"
                                     >
                                         <div className="flex items-center gap-3.5 flex-1 min-w-0">
-                                            <div className="size-10 shrink-0 rounded-sm bg-primary text-primary-foreground flex items-center justify-center font-bold text-xs border border-primary/20">
+                                            <div className="size-10 shrink-0 bg-primary text-primary-foreground flex items-center justify-center font-bold text-xs border border-primary/20">
                                                 {row.creator_name.split(' ').map((n) => n[0]).slice(0, 2).join('')}
                                             </div>
                                             <div className="min-w-0 flex-1">
-                                                <div className="flex items-center gap-2">
-                                                    <h3 className="text-sm font-bold text-foreground truncate">
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <Link
+                                                        href={`/business/requests/${row.request_id}`}
+                                                        className="text-sm font-bold text-foreground hover:text-primary hover:underline truncate"
+                                                    >
                                                         {row.creator_name}
-                                                    </h3>
+                                                    </Link>
                                                     <span className="text-xs text-muted-foreground font-mono">
                                                         {row.creator_handle ? `@${row.creator_handle.replace(/^@/, '')}` : `@creator_${row.request_id}`}
                                                     </span>
+                                                    {(() => {
+                                                        const act = getCampaignActionNeeded(row, 'business', currentUserId)
+                                                        return act ? (
+                                                            <span className="border border-warning bg-warning/10 text-warning px-2 py-0.5 text-[9px] font-bold uppercase">
+                                                                Action needed: {act.label}
+                                                            </span>
+                                                        ) : null
+                                                    })()}
                                                 </div>
                                                 <p className="text-xs text-muted-foreground truncate">
                                                     {row.offer_details || row.deliverables || 'Collaboration Proposal'}
@@ -334,28 +353,30 @@ export default function BusinessDashboardPage() {
                                             </div>
                                         </div>
 
-                                        <div className="flex flex-wrap items-center gap-3 self-start md:self-auto shrink-0">
+                                        <div className="flex flex-wrap items-center gap-4 shrink-0">
+                                            <CompactStageProgress item={row} />
                                             <span className="text-xs text-muted-foreground font-medium">
-                                                {row.collab_type === 'barter' ? 'Barter' : `₹${Number(row.offered_amount || 0).toLocaleString()}`}
+                                                {row.collab_type === 'barter' ? 'Barter' : `₹${Number(row.offered_amount || 0).toLocaleString('en-IN')}`}
                                             </span>
 
-                                            <span className="text-[10px] font-bold px-2 py-0.5 uppercase tracking-wider border border-primary/20 text-primary bg-primary/5">
-                                                {getStatusLabel(row.status)}
+                                            <span className={`text-[10px] font-bold px-2 py-0.5 uppercase tracking-wider border ${getStatusBadgeStyles(row.status).className}`}>
+                                                {getStatusBadgeStyles(row.status).label}
                                             </span>
 
-                                            <span className="text-xs text-muted-foreground">
-                                                Deadline: {new Date(row.deadline).toLocaleDateString()}
+                                            <span className="text-xs font-mono text-muted-foreground">
+                                                {row.deadline ? formatIstDate(row.deadline) : 'Deadline TBD'}
                                             </span>
 
                                             <Link
-                                                href={`/business/discover?q=${encodeURIComponent(row.creator_name)}`}
-                                                className="border border-border bg-background hover:bg-muted text-foreground text-xs font-bold px-3 py-1.5 transition-colors flex items-center gap-1 rounded-sm"
+                                                href={`/business/requests/${row.request_id}`}
+                                                className="border border-border bg-card hover:bg-muted text-foreground text-xs font-bold px-3 py-1.5 transition-colors flex items-center gap-1"
                                             >
-                                                <span>View Creator</span>
-                                                <ExternalLink className="size-3" />
+                                                <span>Open</span>
+                                                <ChevronRight className="size-3" />
                                             </Link>
                                         </div>
                                     </div>
+                                ) : null
                                 ))
                             )}
                         </div>

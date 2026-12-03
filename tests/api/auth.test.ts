@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test'
 import crypto from 'crypto'
-import { query, closePool } from '@/lib/db'
+import { query, withTransaction, closePool } from '@/lib/db'
+import { resetApiTestDatabase } from '@/tests/helpers/test-db'
 import {
   registerUser,
   loginUser,
@@ -12,8 +13,10 @@ import {
 } from '@/lib/auth'
 import { POST as registerHandler } from '@/app/api/auth/register/route'
 import { POST as loginHandler } from '@/app/api/auth/login/route'
+import { GET as meHandler } from '@/app/api/auth/me/route'
 import { POST as forgotPasswordHandler } from '@/app/api/auth/forgot-password/route'
 import { POST as resetPasswordHandler } from '@/app/api/auth/reset-password/route'
+import { GET as requestsListHandler } from '@/app/api/requests/route'
 import { proxy } from '@/proxy'
 import { NextRequest } from 'next/server'
 
@@ -21,20 +24,15 @@ describe('Authentication & Authorization Suite', () => {
   let validLocationId: number
 
   beforeAll(async () => {
+    clearAllRateLimits()
+    await resetApiTestDatabase()
+
     // Fetch valid reference IDs
     const locRes = await query<{ location_id: number }>('SELECT location_id FROM locations LIMIT 1')
     validLocationId = locRes.rows[0].location_id
-  })
+  }, 30000)
 
   afterAll(async () => {
-    // Clean up test data
-    await query(`
-      DELETE FROM sessions WHERE user_id IN (SELECT user_id FROM users WHERE email LIKE '%@authtest.com');
-      DELETE FROM password_reset_tokens WHERE user_id IN (SELECT user_id FROM users WHERE email LIKE '%@authtest.com');
-      DELETE FROM businesses WHERE user_id IN (SELECT user_id FROM users WHERE email LIKE '%@authtest.com');
-      DELETE FROM creators WHERE user_id IN (SELECT user_id FROM users WHERE email LIKE '%@authtest.com');
-      DELETE FROM users WHERE email LIKE '%@authtest.com';
-    `)
     clearAllRateLimits()
     await closePool()
   })
@@ -45,7 +43,6 @@ describe('Authentication & Authorization Suite', () => {
   describe('Registration Transaction Rollback', () => {
     it('should rollback the user insert when the profile insert fails', async () => {
       const email = 'rollback_test@authtest.com'
-      await query('DELETE FROM users WHERE email = $1', [email])
 
       // Attempt to register with a non-existent location_id that bypasses pre-check or triggers DB error
       // By passing an invalid creator category or causing a database constraint failure:
@@ -55,6 +52,7 @@ describe('Authentication & Authorization Suite', () => {
         password: 'password123',
         role: 'creator',
         location_id: validLocationId,
+        accept_terms: true,
         creatorData: {
           full_name: 'Test Rollback',
           location_id: validLocationId,
@@ -77,7 +75,6 @@ describe('Authentication & Authorization Suite', () => {
   describe('Duplicate Email Handling', () => {
     it('should reject duplicate email registration with 409 status', async () => {
       const email = 'duplicate_test@authtest.com'
-      await query('DELETE FROM users WHERE email = $1', [email])
 
       // First registration succeeds
       const firstReg = await registerUser({
@@ -85,6 +82,7 @@ describe('Authentication & Authorization Suite', () => {
         password: 'password123',
         role: 'business',
         location_id: validLocationId,
+        accept_terms: true,
         businessData: {
           business_name: 'Initial Business',
           contact_phone: '+91 99999 11111',
@@ -101,6 +99,7 @@ describe('Authentication & Authorization Suite', () => {
           password: 'anotherpassword123',
           role: 'business',
           location_id: validLocationId,
+          accept_terms: true,
           businessData: {
             business_name: 'Duplicate Business',
           },
@@ -128,6 +127,7 @@ describe('Authentication & Authorization Suite', () => {
           password: 'password123',
           role: 'admin',
           location_id: validLocationId,
+          accept_terms: true,
         }),
       })
 
@@ -139,13 +139,13 @@ describe('Authentication & Authorization Suite', () => {
 
     it('should reject wrong-role access with 403 via requireRole', async () => {
       const email = 'business_role_check@authtest.com'
-      await query('DELETE FROM users WHERE email = $1', [email])
 
       const { token } = await registerUser({
         email,
         password: 'password123',
         role: 'business',
         location_id: validLocationId,
+        accept_terms: true,
         businessData: {
           business_name: 'Role Check Business',
         },
@@ -168,13 +168,13 @@ describe('Authentication & Authorization Suite', () => {
 
     it('should reject wrong-role route access in Next.js 16 proxy with 403', async () => {
       const email = 'proxy_role_check@authtest.com'
-      await query('DELETE FROM users WHERE email = $1', [email])
 
       const { token } = await registerUser({
         email,
         password: 'password123',
         role: 'business',
         location_id: validLocationId,
+        accept_terms: true,
         businessData: {
           business_name: 'Proxy Check Business',
         },
@@ -200,13 +200,13 @@ describe('Authentication & Authorization Suite', () => {
   describe('Session Expiration & Cleanup', () => {
     it('should reject expired session token with 401', async () => {
       const email = 'expired_session@authtest.com'
-      await query('DELETE FROM users WHERE email = $1', [email])
 
       const { user } = await registerUser({
         email,
         password: 'password123',
         role: 'creator',
         location_id: validLocationId,
+        accept_terms: true,
         creatorData: {
           full_name: 'Expired Session User',
         },
@@ -249,13 +249,13 @@ describe('Authentication & Authorization Suite', () => {
   describe('Password Reset Token Single-Use', () => {
     it('should allow password reset once and reject subsequent reuse of the same token', async () => {
       const email = 'reset_reuse@authtest.com'
-      await query('DELETE FROM users WHERE email = $1', [email])
 
       const { user } = await registerUser({
         email,
         password: 'initialpassword123',
         role: 'business',
         location_id: validLocationId,
+        accept_terms: true,
         businessData: { business_name: 'Reset Test Biz' },
       })
 
@@ -320,6 +320,7 @@ describe('Authentication & Authorization Suite', () => {
           password: 'password123',
           role: 'business',
           location_id: 999999, // Non-existent location ID
+          accept_terms: true,
           businessData: { business_name: 'No Location Biz' },
         }),
       })
@@ -410,6 +411,7 @@ describe('Authentication & Authorization Suite', () => {
         role: 'business',
         business_name: 'Prod Forgot Cafe',
         location_id: validLocationId,
+        accept_terms: true,
       })
 
       // 1. In non-production (e.g. test / development): reset_url IS present
@@ -496,6 +498,178 @@ describe('Authentication & Authorization Suite', () => {
       // Restore environment
       process.env.NODE_ENV = originalEnv
       process.env.AUTH_SECRET = originalSecret
+    })
+  })
+
+  // ---------------------------------------------------------------------------
+  // 9. Terms Acceptance & Account Restriction Enforcement
+  // ---------------------------------------------------------------------------
+  describe('Terms Acceptance & Sanction Restrictions', () => {
+    it('should reject registration without terms acceptance (400) and record terms_accepted_at when accepted', async () => {
+      const missingTermsReq = new Request('http://localhost:3000/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'no_terms@authtest.com',
+          password: 'password123',
+          role: 'business',
+          location_id: validLocationId,
+          businessData: { business_name: 'No Terms Cafe' },
+        }),
+      })
+      const missingRes = await registerHandler(missingTermsReq)
+      expect(missingRes.status).toBe(400)
+      const missingBody = await missingRes.json()
+      expect(missingBody.error).toContain('accept the platform guidelines and terms')
+
+      const validReq = new Request('http://localhost:3000/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'accepted_terms@authtest.com',
+          password: 'password123',
+          role: 'creator',
+          location_id: validLocationId,
+          acceptTerms: true,
+          creatorData: { full_name: 'Terms Accepted Creator' },
+        }),
+      })
+      const validRes = await registerHandler(validReq)
+      expect(validRes.status).toBe(201)
+      const userCheck = await query<{ terms_accepted_at: string | null }>(
+        'SELECT terms_accepted_at FROM users WHERE email = $1',
+        ['accepted_terms@authtest.com']
+      )
+      expect(userCheck.rows[0]?.terms_accepted_at).not.toBeNull()
+    })
+
+    it('should allow login with unpaid penalty, block temporary_block/suspension with clear reason & end date, and invalidate active sessions immediately', async () => {
+      const adminRow = await query<{ user_id: number }>(
+        `SELECT user_id FROM users WHERE role = 'admin' LIMIT 1`
+      )
+      const adminUserId = adminRow.rows[0].user_id
+
+      const email = 'sanction_auth_test@authtest.com'
+      const reg = await registerUser({
+        email,
+        password: 'password123',
+        role: 'creator',
+        location_id: validLocationId,
+        accept_terms: true,
+        creatorData: { full_name: 'Sanction Auth Creator' },
+      })
+
+      // 1. Impose unpaid penalty -> does NOT restrict login or session
+      await withTransaction(adminUserId, async (client) => {
+        await client.query(
+          `SELECT fn_impose_sanction($1, $2, 'penalty', $3, NULL, NULL, $4)`,
+          [reg.user.user_id, adminUserId, 'Late upload administrative fee', 2500]
+        )
+      })
+
+      const penaltyLoginRes = await loginHandler(
+        new Request('http://localhost:3000/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '127.0.0.50' },
+          body: JSON.stringify({ email, password: 'password123' }),
+        })
+      )
+      expect(penaltyLoginRes.status).toBe(200)
+      const penaltySession = await getSession(reg.token)
+      expect(penaltySession?.user.user_id).toBe(reg.user.user_id)
+
+      // 2. Impose temporary_block -> existing session is immediately revoked & login returns reason + end date
+      const blockEndsAt = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString()
+      const blockRes = await withTransaction(adminUserId, async (client) => {
+        return client.query<{ sanction_id: number }>(
+          `SELECT sanction_id FROM fn_impose_sanction($1, $2, 'temporary_block', $3, NULL, $4::timestamptz, NULL)`,
+          [reg.user.user_id, adminUserId, 'Repeated failure to deliver post', blockEndsAt]
+        )
+      })
+      const blockSanctionId = blockRes.rows[0].sanction_id
+
+      // Active sessions are revoked immediately by trg_sanctions_revoke_sessions
+      expect(await getSession(reg.token)).toBeNull()
+
+      const reqRevokedRes = await requestsListHandler(
+        new NextRequest('http://localhost:3000/api/requests', {
+          headers: { cookie: `goa_session=${reg.token}` },
+        })
+      )
+      expect(reqRevokedRes.status).toBe(401)
+
+      // Even if a session row exists (e.g. a future starts_at became active), getSession re-verifies fn_is_user_restricted -> 403
+      const staleToken = 'stale-restricted-' + crypto.randomUUID()
+      await query(
+        `INSERT INTO sessions (token, user_id, expires_at) VALUES ($1, $2, now() + interval '1 day')`,
+        [staleToken, reg.user.user_id]
+      )
+      await expect(getSession(staleToken)).rejects.toThrow(/temporarily blocked/i)
+
+      const meBlockedRes = await meHandler(
+        new NextRequest('http://localhost:3000/api/auth/me', {
+          headers: { cookie: `goa_session=${staleToken}` },
+        })
+      )
+      expect(meBlockedRes.status).toBe(403)
+      const meBlockedBody = await meBlockedRes.json()
+      expect(meBlockedBody.restricted).toBe(true)
+      expect(meBlockedBody.error).toContain('Repeated failure to deliver post')
+
+      const reqBlockedRes = await requestsListHandler(
+        new NextRequest('http://localhost:3000/api/requests', {
+          headers: { cookie: `goa_session=${staleToken}` },
+        })
+      )
+      expect(reqBlockedRes.status).toBe(403)
+
+      const loginBlockedRes = await loginHandler(
+        new Request('http://localhost:3000/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '127.0.0.51' },
+          body: JSON.stringify({ email, password: 'password123' }),
+        })
+      )
+      expect(loginBlockedRes.status).toBe(403)
+      const loginBlockedBody = await loginBlockedRes.json()
+      expect(loginBlockedBody.error).toContain('temporarily blocked')
+      expect(loginBlockedBody.error).toContain('Repeated failure to deliver post')
+      expect(loginBlockedBody.error).not.toContain('no end date')
+      expect(loginBlockedBody.data?.restriction_type).toBe('temporary_block')
+      expect(loginBlockedBody.data?.ends_at).toBeTruthy()
+
+      // 3. Lift temporary_block -> user can log in again cleanly
+      await withTransaction(adminUserId, async (client) => {
+        await client.query(`SELECT fn_lift_sanction($1, $2, 'Appeal accepted')`, [
+          blockSanctionId,
+          adminUserId,
+        ])
+      })
+      const relogin = await loginUser(email, 'password123', '127.0.0.53')
+      const restoredSession = await getSession(relogin.token)
+      expect(restoredSession?.user.user_id).toBe(reg.user.user_id)
+
+      // 4. Impose indefinite suspension -> login fails with reason and "no end date"
+      await withTransaction(adminUserId, async (client) => {
+        await client.query(
+          `SELECT fn_impose_sanction($1, $2, 'suspension', $3, NULL, NULL, NULL)`,
+          [reg.user.user_id, adminUserId, 'Fraudulent engagement manipulation']
+        )
+      })
+      const suspLoginRes = await loginHandler(
+        new Request('http://localhost:3000/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '127.0.0.52' },
+          body: JSON.stringify({ email, password: 'password123' }),
+        })
+      )
+      expect(suspLoginRes.status).toBe(403)
+      const suspBody = await suspLoginRes.json()
+      expect(suspBody.error).toContain('suspended')
+      expect(suspBody.error).toContain('Fraudulent engagement manipulation')
+      expect(suspBody.error).toContain('no end date')
+      expect(suspBody.data?.restriction_type).toBe('suspension')
+      expect(suspBody.data?.ends_at).toBeNull()
     })
   })
 })

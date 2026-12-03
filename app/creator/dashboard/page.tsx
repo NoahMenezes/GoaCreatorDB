@@ -11,9 +11,15 @@ import {
     Star,
     TrendingUp,
     ChevronRight,
-    Bell,
+    Loader2,
+    AlertCircle,
+    RefreshCw,
 } from 'lucide-react'
 import { CollaborationRequestRow, CreatorRow, UserRow } from '@/lib/db'
+import { formatIstDate, getCampaignActionNeeded, CampaignSummaryLike } from '@/lib/campaign-ui'
+import { AccountStandingCard } from '@/components/requests/standing-card'
+import { NotificationsBell } from '@/components/requests/notifications-bell'
+import { CompactStageProgress } from '@/components/requests/campaign-timeline'
 
 const statCards = [
     {
@@ -56,34 +62,46 @@ export default function CreatorDashboardPage() {
     const [user, setUser] = useState<UserRow | null>(null)
     const [profile, setProfile] = useState<CreatorRow | null>(null)
     const [profileCompleteness, setProfileCompleteness] = useState(0)
+    const [loading, setLoading] = useState(true)
+    const [error, setError] = useState<string | null>(null)
+
+    const fetchData = async () => {
+        setLoading(true)
+        setError(null)
+        try {
+            const [statsRes, requestsRes, profileRes] = await Promise.all([
+                fetch('/api/dashboard/stats', { credentials: 'include' }),
+                fetch('/api/requests?limit=5', { credentials: 'include' }),
+                fetch('/api/profile', { credentials: 'include' }),
+            ])
+
+            if (statsRes.ok) {
+                const statsData = await statsRes.json()
+                setStats(statsData.data || {})
+            }
+            if (requestsRes.ok) {
+                const reqData = await requestsRes.json()
+                setRequests((reqData.data || []) as unknown as CollaborationRequestRow[])
+            } else {
+                const errJson = await requestsRes.json().catch(() => ({}))
+                if (requestsRes.status >= 400) {
+                    setError(errJson.error || 'Failed to load requests')
+                }
+            }
+            if (profileRes.ok) {
+                const profileData = await profileRes.json()
+                setUser((profileData.data?.user || null) as unknown as UserRow | null)
+                setProfile((profileData.data?.profile || null) as unknown as CreatorRow | null)
+                setProfileCompleteness(profileData.data?.completeness || 0)
+            }
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Dashboard load error')
+        } finally {
+            setLoading(false)
+        }
+    }
 
     useEffect(() => {
-        const fetchData = async () => {
-            try {
-                const [statsRes, requestsRes, profileRes] = await Promise.all([
-                    fetch('/api/dashboard/stats', { credentials: 'include' }),
-                    fetch('/api/requests?status=pending', { credentials: 'include' }),
-                    fetch('/api/profile', { credentials: 'include' }),
-                ])
-
-                if (statsRes.ok) {
-                    const statsData = await statsRes.json()
-                    setStats(statsData.data || {})
-                }
-                if (requestsRes.ok) {
-                    const reqData = await requestsRes.json()
-                    setRequests((reqData.data || []) as unknown as CollaborationRequestRow[])
-                }
-                if (profileRes.ok) {
-                    const profileData = await profileRes.json()
-                    setUser((profileData.data?.user || null) as unknown as UserRow | null)
-                    setProfile((profileData.data?.profile || null) as unknown as CreatorRow | null)
-                    setProfileCompleteness(profileData.data?.completeness || 0)
-                }
-            } catch (err) {
-                console.error('Dashboard load error:', err)
-            }
-        }
         fetchData()
     }, [])
 
@@ -116,21 +134,39 @@ export default function CreatorDashboardPage() {
                 <div className="flex items-end gap-3">
                     <Link
                         href="/creator/profile"
-                        className="bg-primary hover:bg-primary/90 text-primary-foreground font-medium text-sm px-5 py-3 flex items-center gap-2 transition-colors rounded-sm shadow-sm"
+                        className="bg-primary hover:bg-primary/90 text-primary-foreground font-medium text-sm px-5 py-3 flex items-center gap-2 transition-colors rounded-none shadow-sm"
                     >
                         <Share2 className="size-4" />
                         <span>Share Media Kit</span>
                     </Link>
 
-                    <button
-                        type="button"
-                        className="size-9 border border-border bg-background flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted rounded-sm cursor-pointer transition-colors"
-                        aria-label="Notifications"
-                    >
-                        <Bell className="size-4" />
-                    </button>
+                    <NotificationsBell />
                 </div>
             </div>
+
+            {/* ACCOUNT STANDING & POLICY ALERTS */}
+            <AccountStandingCard role="creator" />
+
+            {loading ? (
+                <div className="border border-border bg-card p-10 text-center flex flex-col items-center justify-center space-y-3">
+                    <Loader2 className="size-7 text-primary animate-spin" />
+                    <p className="text-sm text-muted-foreground">Loading dashboard...</p>
+                </div>
+            ) : error ? (
+                <div className="border border-destructive/40 bg-destructive/5 p-6 text-center space-y-3">
+                    <AlertCircle className="size-7 text-destructive mx-auto" />
+                    <p className="text-xs font-semibold text-destructive">{error}</p>
+                    <button
+                        type="button"
+                        onClick={fetchData}
+                        className="inline-flex items-center gap-1.5 border border-border bg-background px-4 py-2 text-xs font-bold hover:bg-muted cursor-pointer"
+                    >
+                        <RefreshCw className="size-3.5" />
+                        <span>Retry</span>
+                    </button>
+                </div>
+            ) : (
+                <>
 
             {/* 2. PROFILE COMPLETENESS */}
             <div className="border border-border bg-card p-5 sm:p-6 rounded-sm shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -183,8 +219,8 @@ export default function CreatorDashboardPage() {
                             className="border border-border bg-card p-5 rounded-sm shadow-sm"
                         >
                             <div className="flex items-center justify-between">
-                                <div className="size-8 flex items-center justify-center rounded-md bg-primary/10 border border-primary/10">
-                                    <Icon className="size-4 {card.iconColor}" />
+                                <div className="size-8 flex items-center justify-center bg-primary/10 border border-primary/10">
+                                    <Icon className="size-4 text-primary" />
                                 </div>
                                 <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-primary/10 text-primary border border-primary/20`}>
                                     <span>{card.badge}</span>
@@ -232,77 +268,75 @@ export default function CreatorDashboardPage() {
                             </div>
                         ) : (
                             requests.slice(0, 3).map((req) => {
-        const r = req
-        return (
+                                const r = req as unknown as CollaborationRequestRow &
+                                    CampaignSummaryLike & { business_name?: string }
+                                const actionNeeded = getCampaignActionNeeded(
+                                    r,
+                                    'creator',
+                                    user?.user_id
+                                )
+                                return (
                                 <div
                                     key={req.request_id}
-                                    className="border border-border bg-card p-5 rounded-sm shadow-sm"
+                                    className="border border-border bg-card p-5 rounded-none shadow-sm space-y-3"
                                 >
                                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                                        <div className="flex items-center gap-3 flex-1">
-                                            <div className="size-12 overflow-hidden border border-border shrink-0 relative rounded-md">
+                                        <div className="flex items-center gap-3 flex-1 min-w-0">
+                                            <div className="size-12 overflow-hidden border border-border shrink-0 relative bg-muted">
                                                 <Image
                                                     src="https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?q=80&w=200&auto=format&fit=crop"
-                                                    alt={r.business_email || 'Business'}
+                                                    alt={r.business_name || r.business_email || 'Business'}
                                                     width={56}
                                                     height={56}
                                                     className="size-full object-cover"
                                                 />
                                             </div>
-                                            <div className="space-y-0.5">
-                                                <div className="flex items-center gap-1">
+                                            <div className="space-y-0.5 min-w-0 flex-1">
+                                                <div className="flex flex-wrap items-center gap-2">
                                                     <h3 className="text-sm font-bold text-foreground truncate">
-                                                        {r.business_email?.split('@')[0] || 'Business'}
+                                                        {r.business_name || r.business_email?.split('@')[0] || 'Business'}
                                                     </h3>
+                                                    {actionNeeded && (
+                                                        <span className="border border-warning bg-warning/10 text-warning px-2 py-0.5 text-[9px] font-bold uppercase">
+                                                            Action needed: {actionNeeded.label}
+                                                        </span>
+                                                    )}
                                                 </div>
-                                                <p className="text-[10px] text-muted-foreground">
+                                                <p className="text-[11px] text-muted-foreground truncate">
                                                     {r.deliverables || r.offer_details || 'Collaboration Details'}
                                                 </p>
                                                 <div className="flex items-center gap-2 mt-1.5">
-                                                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[9px] font-bold ${r.collab_type === 'paid' ? 'bg-primary/10 border-primary/20 text-primary' : 'border-border text-muted-foreground bg-background'}`}>
+                                                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 border text-[9px] font-bold ${r.collab_type === 'paid' ? 'bg-primary/10 border-primary/20 text-primary' : 'border-border text-muted-foreground bg-background'}`}>
                                                         {(r.collab_type || '').toUpperCase()}
                                                     </span>
                                                     <span className="text-xs text-muted-foreground">
-                                                        ₹{r.offered_amount ?? 0}
+                                                        ₹{Number(r.offered_amount ?? 0).toLocaleString('en-IN')}
                                                     </span>
                                                 </div>
                                             </div>
                                         </div>
 
-                                        <div className="flex flex-col sm:flex-row sm:items-end gap-3 sm:w-auto">
-                                            <div className="text-right sm:text-left hidden sm:block">
+                                        <div className="flex flex-col sm:flex-row sm:items-center gap-3 shrink-0">
+                                            <CompactStageProgress item={r} />
+                                            <div className="text-right sm:text-left">
                                                 <div className="text-[10px] text-muted-foreground uppercase tracking-wider font-bold">
                                                     Deadline
                                                 </div>
-                                                <div className="text-xs font-medium text-foreground">
-                                                    {req.deadline || 'No deadline set'}
+                                                <div className="text-xs font-mono text-foreground">
+                                                    {req.deadline ? formatIstDate(req.deadline) : 'Set after sign'}
                                                 </div>
                                             </div>
-                                            <div className="flex gap-2">
-                                                <Link
-                                                    href={`/creator/requests/${req.request_id}`}
-                                                    className="border border-border bg-background text-foreground text-xs font-bold px-4 py-2.5 rounded-sm transition-colors hover:bg-muted"
-                                                >
-                                                    View Details
-                                                </Link>
-                                                <button
-                                                    onClick={() => {
-                                                        fetch(`/api/requests?id=${req.request_id}&action=accept`, {
-                                                            method: 'POST',
-                                                            credentials: 'include',
-                                                        }).then(() => window.location.reload())
-                                                    }}
-                                                    className="bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-bold px-4 py-2.5 rounded-sm transition-colors shadow-sm"
-                                                >
-                                                    Accept
-                                                </button>
-                                            </div>
+                                            <Link
+                                                href={`/creator/requests/${req.request_id}`}
+                                                className="bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-bold px-4 py-2.5 transition-colors shadow-sm text-center"
+                                            >
+                                                Open Campaign &rarr;
+                                            </Link>
                                         </div>
                                     </div>
-</div>
+                                </div>
                                 )
-                            }
-                        ))}
+                            }))}
                     </div>
                 </div>
 
@@ -391,8 +425,8 @@ export default function CreatorDashboardPage() {
                                         <div className="text-[10px] text-muted-foreground">{(req.collab_type || '').toUpperCase()} • ₹{req.offered_amount ?? 0}</div>
                                     </div>
                                     <div className="text-right">
-                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-border text-[9px] font-bold text-foreground">
-                                            {req.deadline || 'TBD'}
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 border border-border text-[9px] font-bold text-foreground">
+                                            {req.deadline ? formatIstDate(req.deadline) : 'Set after sign'}
                                         </span>
                                     </div>
                                 </div>
@@ -405,6 +439,8 @@ export default function CreatorDashboardPage() {
                     </div>
                 </div>
             </div>
+                </>
+            )}
         </main>
     )
 }

@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react'
 import Link from 'next/link'
 import { CheckCircle2, MapPin, Trash2, Loader2, AlertCircle, RefreshCw, Bookmark } from 'lucide-react'
+import { BookingBriefDialog, BookingCreatorOption } from '@/components/requests/booking-brief-dialog'
 
 interface ShortlistCreator {
     business_id: number
@@ -31,6 +32,7 @@ export default function BusinessShortlistPage() {
     const [loading, setLoading] = useState(true)
     const [error, setError] = useState<string | null>(null)
     const [removingId, setRemovingId] = useState<number | null>(null)
+    const [bookingCreator, setBookingCreator] = useState<BookingCreatorOption | null>(null)
 
     const fetchShortlist = async () => {
         setLoading(true)
@@ -227,17 +229,32 @@ export default function BusinessShortlistPage() {
                                     View Profile &rarr;
                                 </Link>
 
-                                <Link
-                                    href={`/business/requests`}
-                                    className="flex-1 bg-primary hover:bg-primary/90 text-primary-foreground text-center font-bold text-xs py-2 transition-colors rounded-none"
+                                <button
+                                    type="button"
+                                    onClick={() =>
+                                        setBookingCreator({
+                                            creator_id: cr.creator_id,
+                                            full_name: cr.full_name,
+                                            location: `${cr.area_name}, ${cr.taluka}`,
+                                            min_paid_rate: cr.min_paid_rate,
+                                            accepts_barter: cr.accepts_barter,
+                                        })
+                                    }
+                                    className="flex-1 bg-primary hover:bg-primary/90 text-primary-foreground text-center font-bold text-xs py-2 transition-colors rounded-none cursor-pointer"
                                 >
-                                    Send Collab Request
-                                </Link>
+                                    Send Booking Brief
+                                </button>
                             </div>
                         </div>
                     ))}
                 </div>
             )}
+
+            <BookingBriefDialog
+                open={Boolean(bookingCreator)}
+                onClose={() => setBookingCreator(null)}
+                fixedCreator={bookingCreator}
+            />
         </main>
     )
 }

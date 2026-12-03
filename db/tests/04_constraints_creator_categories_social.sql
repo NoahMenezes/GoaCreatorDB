@@ -24,8 +24,8 @@ BEGIN
   SELECT category_id INTO v_cat1 FROM categories ORDER BY category_id LIMIT 1;
   SELECT category_id INTO v_cat2 FROM categories ORDER BY category_id OFFSET 1 LIMIT 1;
 
-  INSERT INTO users (email, password_hash, role) VALUES ('soc_u1@test.com', 'h', 'creator') RETURNING user_id INTO v_u1;
-  INSERT INTO users (email, password_hash, role) VALUES ('soc_u2@test.com', 'h', 'creator') RETURNING user_id INTO v_u2;
+  INSERT INTO users (email, password_hash, role, terms_accepted_at) VALUES ('soc_u1@test.com', 'h', 'creator', now()) RETURNING user_id INTO v_u1;
+  INSERT INTO users (email, password_hash, role, terms_accepted_at) VALUES ('soc_u2@test.com', 'h', 'creator', now()) RETURNING user_id INTO v_u2;
 
   INSERT INTO creators (user_id, location_id, full_name) VALUES (v_u1, v_loc, 'Social Creator 1') RETURNING creator_id INTO v_c1;
   INSERT INTO creators (user_id, location_id, full_name) VALUES (v_u2, v_loc, 'Social Creator 2') RETURNING creator_id INTO v_c2;
@@ -90,9 +90,6 @@ BEGIN
     INSERT INTO test_results (test_name, status, message)
     VALUES ('ck_social_accounts_platform', 'PASS', 'Rejected invalid social platform');
   END;
-
-  -- Cleanup
-  DELETE FROM users WHERE email LIKE '%@test.com';
 END $test$;
 
 SELECT status, test_name, message FROM test_results ORDER BY id;

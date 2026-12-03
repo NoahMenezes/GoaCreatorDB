@@ -25,11 +25,72 @@ export type SanitizedUser = Omit<UserRow, 'password_hash'>
 
 export class AuthError extends Error {
   status: number
-  constructor(message: string, status: number = 401) {
+  details?: Record<string, unknown>
+  constructor(message: string, status: number = 401, details?: Record<string, unknown>) {
     super(message)
     this.name = 'AuthError'
     this.status = status
+    this.details = details
   }
+}
+
+export interface RestrictionStanding {
+  is_restricted: boolean
+  active_restriction_type: 'temporary_block' | 'suspension' | null
+  restriction_reason: string | null
+  restriction_ends_at: string | null
+}
+
+function formatRestrictionEndIst(endsAt: string): string {
+  const dt = new Date(endsAt)
+  if (isNaN(dt.getTime())) return endsAt
+  return dt.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+    timeZoneName: 'short',
+  })
+}
+
+export async function getUserRestrictionStanding(userId: number): Promise<RestrictionStanding | null> {
+  const res = await query<RestrictionStanding>(
+    `SELECT is_restricted, active_restriction_type, restriction_reason, restriction_ends_at
+     FROM v_user_standing
+     WHERE user_id = $1`,
+    [userId]
+  )
+  return res.rows[0] ?? null
+}
+
+export function buildRestrictionError(standing: RestrictionStanding): AuthError {
+  const reason = standing.restriction_reason || 'Policy violation'
+  if (standing.active_restriction_type === 'temporary_block') {
+    const endsDisplay = standing.restriction_ends_at
+      ? formatRestrictionEndIst(standing.restriction_ends_at)
+      : 'unspecified end date'
+    return new AuthError(
+      `Your account is temporarily blocked until ${endsDisplay}. Reason: ${reason}`,
+      403,
+      {
+        restriction_type: 'temporary_block',
+        reason,
+        ends_at: standing.restriction_ends_at,
+      }
+    )
+  }
+  return new AuthError(
+    `Your account is suspended (no end date). Reason: ${reason}`,
+    403,
+    {
+      restriction_type: 'suspension',
+      reason,
+      ends_at: null,
+    }
+  )
 }
 
 const SALT_ROUNDS = 12
@@ -116,6 +177,8 @@ export interface RegisterUserData {
   email: string
   password: string
   role: 'business' | 'creator' | 'admin'
+  accept_terms?: boolean
+  acceptTerms?: boolean
   location_id?: number | string
   businessData?: {
     business_name: string
@@ -161,6 +224,11 @@ export async function registerUser(data: RegisterUserData) {
     throw new AuthError('Password must be at least 6 characters.', 400)
   }
 
+  const acceptedTerms = data.accept_terms === true || data.acceptTerms === true
+  if (!acceptedTerms) {
+    throw new AuthError('You must accept the platform guidelines and terms to register.', 400)
+  }
+
   const emailLower = data.email.trim().toLowerCase()
 
   // Duplicate email returns 409
@@ -200,8 +268,8 @@ export async function registerUser(data: RegisterUserData) {
   return withTransaction(async (client) => {
     // 1. Create users row
     const userRes = await client.query<UserRow>(
-      `INSERT INTO users (email, password_hash, role, is_verified)
-       VALUES ($1, $2, $3, false)
+      `INSERT INTO users (email, password_hash, role, is_verified, terms_accepted_at)
+       VALUES ($1, $2, $3, false, now())
        RETURNING *`,
       [emailLower, passwordHash, data.role]
     )
@@ -405,6 +473,12 @@ export async function loginUser(email: string, password: string, clientIp: strin
   // Reset rate limit on successful authentication
   resetRateLimit(rateLimitKey)
 
+  // Check active restriction standing (temporary_block or suspension); unpaid penalties do NOT restrict login
+  const standing = await getUserRestrictionStanding(user.user_id)
+  if (standing?.is_restricted) {
+    throw buildRestrictionError(standing)
+  }
+
   // 4. Create new 7-day session in Postgres sessions table
   const token = crypto.randomUUID()
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
@@ -498,11 +572,14 @@ export async function getSession(tokenOverride?: string): Promise<SessionData | 
     email: string
     role: 'admin' | 'business' | 'creator'
     is_verified: boolean
+    terms_accepted_at: string
     created_at: string
     updated_at: string
+    is_restricted: boolean
   }>(
     `SELECT s.session_id, s.token, s.user_id, s.created_at AS session_created_at, s.expires_at,
-            u.email, u.role, u.is_verified, u.created_at, u.updated_at
+            u.email, u.role, u.is_verified, u.terms_accepted_at, u.created_at, u.updated_at,
+            fn_is_user_restricted(u.user_id) AS is_restricted
      FROM sessions s
      JOIN users u ON s.user_id = u.user_id
      WHERE s.token = $1 AND s.expires_at > now()`,
@@ -512,11 +589,21 @@ export async function getSession(tokenOverride?: string): Promise<SessionData | 
   const row = sessionRes.rows[0]
   if (!row) return null
 
+  // Re-verify live restriction status on every authenticated request so revoked sessions stop immediately
+  if (row.is_restricted) {
+    const standing = await getUserRestrictionStanding(row.user_id)
+    if (standing?.is_restricted) {
+      throw buildRestrictionError(standing)
+    }
+    throw new AuthError('Your account is currently restricted.', 403)
+  }
+
   const user: SanitizedUser = {
     user_id: row.user_id,
     email: row.email,
     role: row.role,
     is_verified: row.is_verified,
+    terms_accepted_at: row.terms_accepted_at,
     created_at: row.created_at,
     updated_at: row.updated_at,
   }

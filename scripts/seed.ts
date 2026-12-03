@@ -1,6 +1,7 @@
 import bcrypt from 'bcrypt'
 import { faker } from '@faker-js/faker'
-import { query, closePool } from '../lib/db'
+import { query, withTransaction, closePool } from '../lib/db'
+import { resetDatabase } from './db-reset'
 
 // Fix the seed for deterministic generation across runs
 faker.seed(42)
@@ -16,29 +17,137 @@ interface CategoryRow {
   category_name: string
 }
 
+interface CampaignItemInput {
+  item_type: 'reel' | 'story' | 'post' | 'video' | 'other'
+  platform: 'instagram' | 'youtube'
+  description: string
+  sort_order: number
+}
+
+const GUIDELINES_VERSION = '2026-12-v1'
+
+/**
+ * NOTE ON BACKDATING IN SEED ONLY:
+ * Production triggers strictly forbid updating `campaign_events`, setting a past
+ * `deadline`, backdating `disputes.raised_at`, or modifying historical `requested_at`/
+ * `submitted_at` timestamps. To seed authentic overdue, 8-day escalation, and 72-hour
+ * dispute window fixtures plus a 6-month timeline spread, these helpers temporarily set
+ * `SET LOCAL session_replication_role = replica` strictly inside a single seed-only
+ * transaction (automatically reverted at COMMIT). Application code never uses this.
+ */
+async function backdateCampaignTimestamps(
+  requestId: number,
+  daysAgo: number,
+  overrideDeadlineDaysFromNow?: number,
+  includeSubmissions: boolean = true
+) {
+  await withTransaction(async (client) => {
+    // SEED-ONLY: bypass append-only / past-date triggers while backdating seeded fixtures
+    await client.query("SET LOCAL session_replication_role = 'replica'")
+
+    await client.query(
+      `UPDATE collaboration_requests
+       SET requested_at = now() - ($2::int * interval '1 day'),
+           responded_at = CASE
+             WHEN responded_at IS NOT NULL THEN now() - (GREATEST(0, $2::int - 1) * interval '1 day')
+             ELSE NULL
+           END,
+           deadline = CASE
+             WHEN $3::int IS NOT NULL THEN (now() AT TIME ZONE 'Asia/Kolkata')::date + $3::int
+             ELSE deadline
+           END
+       WHERE request_id = $1`,
+      [requestId, daysAgo, overrideDeadlineDaysFromNow ?? null]
+    )
+
+    await client.query(
+      `UPDATE agreements
+       SET created_at = now() - ($2::int * interval '1 day'),
+           business_signed_at = now() - ($2::int * interval '1 day'),
+           creator_signed_at = CASE
+             WHEN creator_signed_at IS NOT NULL THEN now() - (GREATEST(0, $2::int - 1) * interval '1 day')
+             ELSE NULL
+           END
+       WHERE request_id = $1`,
+      [requestId, daysAgo]
+    )
+
+    if (includeSubmissions) {
+      await client.query(
+        `UPDATE deliverable_submissions
+         SET submitted_at = now() - (GREATEST(0, $2::int - 2) * interval '1 day'),
+             reviewed_at = CASE
+               WHEN reviewed_at IS NOT NULL THEN now() - (GREATEST(0, $2::int - 3) * interval '1 day')
+               ELSE NULL
+             END
+         WHERE request_id = $1`,
+        [requestId, daysAgo]
+      )
+    }
+
+    await client.query(
+      `UPDATE campaign_events
+       SET occurred_at = now() - ($2::int * interval '1 day')
+       WHERE request_id = $1`,
+      [requestId, daysAgo]
+    )
+
+    await client.query("SET LOCAL session_replication_role = 'origin'")
+  })
+}
+
+async function backdateSubmissionSubmittedAt(submissionId: number, requestId: number, daysAgo: number) {
+  await withTransaction(async (client) => {
+    // SEED-ONLY: backdate submission age for the 8-day waiting-for-review fixture
+    await client.query("SET LOCAL session_replication_role = 'replica'")
+    await client.query(
+      `UPDATE deliverable_submissions
+       SET submitted_at = now() - ($2::int * interval '1 day')
+       WHERE submission_id = $1`,
+      [submissionId, daysAgo]
+    )
+    await client.query(
+      `UPDATE campaign_events
+       SET occurred_at = now() - ($2::int * interval '1 day')
+       WHERE request_id = $1 AND event_type = 'deliverable_submitted'`,
+      [requestId, daysAgo]
+    )
+    await client.query("SET LOCAL session_replication_role = 'origin'")
+  })
+}
+
+async function backdateDisputeRaisedAt(disputeId: number, requestId: number, hoursAgo: number) {
+  await withTransaction(async (client) => {
+    // SEED-ONLY: backdate dispute raised_at to exercise the 72-hour response window
+    await client.query("SET LOCAL session_replication_role = 'replica'")
+    await client.query(
+      `UPDATE disputes
+       SET raised_at = now() - ($2::int * interval '1 hour')
+       WHERE dispute_id = $1`,
+      [disputeId, hoursAgo]
+    )
+    await client.query(
+      `UPDATE campaign_events
+       SET occurred_at = now() - ($2::int * interval '1 hour')
+       WHERE request_id = $1 AND event_type = 'dispute_raised'`,
+      [requestId, hoursAgo]
+    )
+    await client.query("SET LOCAL session_replication_role = 'origin'")
+  })
+}
+
 export async function seedDatabase() {
   console.log('🌱 Starting database seed for GoaCreatorDB...')
 
-  // 1. Clean data tables (reset identity counters, preserving reference data)
-  console.log('🧹 Truncating existing transactional data...')
-  await query(`
-    TRUNCATE TABLE
-      audit_log,
-      reviews,
-      shortlists,
-      collaboration_requests,
-      creator_metrics,
-      social_accounts,
-      creator_categories,
-      creators,
-      businesses,
-      sessions,
-      password_reset_tokens,
-      users
-    RESTART IDENTITY CASCADE;
-  `)
+  // Because campaign_events strictly forbids TRUNCATE/DELETE and campaign FKs use
+  // ON DELETE RESTRICT, reset cleanly via schema drop+migrate whenever users already exist.
+  const existingUsers = await query<{ count: number }>('SELECT COUNT(*)::int AS count FROM users')
+  if ((existingUsers.rows[0]?.count ?? 0) > 0) {
+    console.log('🔄 Existing data detected; resetting schema cleanly before seeding...')
+    await resetDatabase()
+  }
 
-  // 2. Fetch reference data
+  // 1. Fetch reference data
   const locationsRes = await query<LocationRow>('SELECT location_id, area_name, taluka FROM locations')
   const categoriesRes = await query<CategoryRow>('SELECT category_id, category_name FROM categories')
   const locations = locationsRes.rows
@@ -58,7 +167,7 @@ export async function seedDatabase() {
     return cat ? cat.category_id : categories[0].category_id
   }
 
-  // 3. Hash passwords (demo logins + ONE shared hash for bulk users)
+  // 2. Hash passwords (demo logins + ONE shared hash for bulk users)
   console.log('🔐 Computing bcrypt hashes (12 rounds)...')
   const [adminHash, businessHash, creatorHash, bulkHash] = await Promise.all([
     bcrypt.hash('admin123', 12),
@@ -67,23 +176,23 @@ export async function seedDatabase() {
     bcrypt.hash('password123', 12),
   ])
 
-  // 4. Create Admin Demo Account
+  // 3. Create Admin Demo Account (must remain active/unrestricted)
   console.log('👤 Seeding Admin account...')
   const adminRes = await query<{ user_id: number }>(
-    `INSERT INTO users (email, password_hash, role, is_verified)
-     VALUES ($1, $2, 'admin', true) RETURNING user_id`,
+    `INSERT INTO users (email, password_hash, role, is_verified, terms_accepted_at)
+     VALUES ($1, $2, 'admin', true, now()) RETURNING user_id`,
     ['admin@goaconnect.in', adminHash]
   )
   const adminUserId = adminRes.rows[0].user_id
 
-  // 5. Seed Hand-curated Businesses & Creators
+  // 4. Seed Hand-curated Businesses & Creators
   console.log('🏢 Seeding hand-curated and demo accounts...')
 
   // Demo Business: Café Palmeira (Demo Fictional)
   const palmeiraLocId = findLocation('Calangute')
   const palmeiraUserRes = await query<{ user_id: number }>(
-    `INSERT INTO users (email, password_hash, role, is_verified)
-     VALUES ($1, $2, 'business', true) RETURNING user_id`,
+    `INSERT INTO users (email, password_hash, role, is_verified, terms_accepted_at)
+     VALUES ($1, $2, 'business', true, now()) RETURNING user_id`,
     ['palmeira@goaconnect.in', businessHash]
   )
   const palmeiraUserId = palmeiraUserRes.rows[0].user_id
@@ -108,8 +217,8 @@ export async function seedDatabase() {
   // Demo Creator: Rahul Naik (Demo Fictional)
   const rahulLocId = findLocation('Panjim')
   const rahulUserRes = await query<{ user_id: number }>(
-    `INSERT INTO users (email, password_hash, role, is_verified)
-     VALUES ($1, $2, 'creator', true) RETURNING user_id`,
+    `INSERT INTO users (email, password_hash, role, is_verified, terms_accepted_at)
+     VALUES ($1, $2, 'creator', true, now()) RETURNING user_id`,
     ['rahul@goaconnect.in', creatorHash]
   )
   const rahulUserId = rahulUserRes.rows[0].user_id
@@ -127,7 +236,6 @@ export async function seedDatabase() {
   )
   const rahulCreatorId = rahulCreatorRes.rows[0].creator_id
 
-  // Categories & Social for Rahul
   await query(
     `INSERT INTO creator_categories (creator_id, category_id, is_primary) VALUES ($1, $2, true)`,
     [rahulCreatorId, findCategory('Food')]
@@ -149,7 +257,6 @@ export async function seedDatabase() {
     [rahulCreatorId]
   )
 
-  // Curated Creators from frontend
   interface CuratedCreator {
     name: string
     email: string
@@ -230,7 +337,6 @@ export async function seedDatabase() {
     },
   ]
 
-  // Track all creators and businesses for bulk generation & requests
   interface CreatorEntry {
     creatorId: number
     userId: number
@@ -266,8 +372,8 @@ export async function seedDatabase() {
   for (const c of curatedCreators) {
     const locId = findLocation(c.area)
     const uRes = await query<{ user_id: number }>(
-      `INSERT INTO users (email, password_hash, role, is_verified)
-       VALUES ($1, $2, 'creator', true) RETURNING user_id`,
+      `INSERT INTO users (email, password_hash, role, is_verified, terms_accepted_at)
+       VALUES ($1, $2, 'creator', true, now()) RETURNING user_id`,
       [c.email, bulkHash]
     )
     const uId = uRes.rows[0].user_id
@@ -304,7 +410,6 @@ export async function seedDatabase() {
     })
   }
 
-  // Curated Businesses from frontend (fictionalized)
   const curatedBusinesses = [
     {
       name: 'Sol & Mirage Beach Club (Fictional)',
@@ -347,8 +452,8 @@ export async function seedDatabase() {
   for (const b of curatedBusinesses) {
     const locId = findLocation(b.area)
     const uRes = await query<{ user_id: number }>(
-      `INSERT INTO users (email, password_hash, role, is_verified)
-       VALUES ($1, $2, 'business', true) RETURNING user_id`,
+      `INSERT INTO users (email, password_hash, role, is_verified, terms_accepted_at)
+       VALUES ($1, $2, 'business', true, now()) RETURNING user_id`,
       [b.email, bulkHash]
     )
     const uId = uRes.rows[0].user_id
@@ -367,10 +472,8 @@ export async function seedDatabase() {
     })
   }
 
-  // 6. Bulk Generation: ~120 creators total (6 curated + 114 bulk), ~40 businesses total (5 curated + 35 bulk)
+  // 5. Bulk Generation: ~120 creators total, ~40 businesses total
   console.log('👥 Generating 114 bulk creators and 35 bulk businesses...')
-
-  // Bulk Businesses (35)
   const businessIndustries = [
     'Food & Beach Dining',
     'Travel & Villas',
@@ -387,8 +490,8 @@ export async function seedDatabase() {
     const industry = faker.helpers.arrayElement(businessIndustries)
 
     const uRes = await query<{ user_id: number }>(
-      `INSERT INTO users (email, password_hash, role, is_verified)
-       VALUES ($1, $2, 'business', $3) RETURNING user_id`,
+      `INSERT INTO users (email, password_hash, role, is_verified, terms_accepted_at)
+       VALUES ($1, $2, 'business', $3, now()) RETURNING user_id`,
       [email, bulkHash, faker.datatype.boolean(0.85)]
     )
     const uId = uRes.rows[0].user_id
@@ -415,7 +518,6 @@ export async function seedDatabase() {
     })
   }
 
-  // Bulk Creators (114)
   for (let i = 1; i <= 114; i++) {
     const fullName = `${faker.person.firstName()} ${faker.person.lastName()} (Demo Fictional)`
     const email = `creator_${i}_${faker.internet.username().toLowerCase()}@example.com`
@@ -425,8 +527,8 @@ export async function seedDatabase() {
     const isVerified = faker.datatype.boolean(0.65)
 
     const uRes = await query<{ user_id: number }>(
-      `INSERT INTO users (email, password_hash, role, is_verified)
-       VALUES ($1, $2, 'creator', $3) RETURNING user_id`,
+      `INSERT INTO users (email, password_hash, role, is_verified, terms_accepted_at)
+       VALUES ($1, $2, 'creator', $3, now()) RETURNING user_id`,
       [email, bulkHash, isVerified]
     )
     const uId = uRes.rows[0].user_id
@@ -435,25 +537,16 @@ export async function seedDatabase() {
       `INSERT INTO creators (
          user_id, location_id, full_name, bio, accepts_barter, min_paid_rate
        ) VALUES ($1, $2, $3, $4, $5, $6) RETURNING creator_id`,
-      [
-        uId,
-        loc.location_id,
-        fullName,
-        faker.person.bio(),
-        acceptsBarter,
-        minRate,
-      ]
+      [uId, loc.location_id, fullName, faker.person.bio(), acceptsBarter, minRate]
     )
     const crId = cRes.rows[0].creator_id
 
-    // Primary category
     const cat1 = faker.helpers.arrayElement(categories)
     await query(
       `INSERT INTO creator_categories (creator_id, category_id, is_primary) VALUES ($1, $2, true)`,
       [crId, cat1.category_id]
     )
 
-    // Optional secondary category
     if (faker.datatype.boolean(0.4)) {
       const remainingCats = categories.filter((c) => c.category_id !== cat1.category_id)
       const cat2 = faker.helpers.arrayElement(remainingCats)
@@ -463,7 +556,6 @@ export async function seedDatabase() {
       )
     }
 
-    // Social accounts (Instagram guaranteed, YouTube 40% chance)
     const accounts: number[] = []
     const cleanHandle = `@${faker.helpers.slugify(fullName).toLowerCase().replace(/[^a-z0-9_]/g, '')}_${i}`
     const sa1Res = await query<{ account_id: number }>(
@@ -492,7 +584,7 @@ export async function seedDatabase() {
     })
   }
 
-  // 7. Creator Metrics: 3-6 monthly snapshots per social account
+  // 6. Creator Metrics: 3-6 monthly snapshots per social account
   console.log('📈 Seeding 3-6 months of metrics snapshots per social account...')
   const now = new Date()
 
@@ -540,128 +632,837 @@ export async function seedDatabase() {
     }
   }
 
-  // 8. Collaboration Requests: ~400 requests spread over last 6 months
-  console.log('🤝 Seeding ~400 collaboration requests and transitions...')
-  const targetRequestCount = 400
-  const usedPairs = new Set<string>()
+  // =========================================================================
+  // 7. Managed Campaign Workflow Helper Utilities (calls PL/pgSQL functions!)
+  // =========================================================================
+  let urlCounter = 1
+  const nextPostUrl = (platform: 'instagram' | 'youtube', tag: string) => {
+    const seq = urlCounter++
+    return platform === 'instagram'
+      ? `https://instagram.com/p/goa_${tag}_${seq}`
+      : `https://youtube.com/watch?v=goa_${tag}_${seq}`
+  }
 
+  const futureDateStr = (daysAhead: number) => {
+    const d = new Date(Date.now() + daysAhead * 86400000)
+    return d.toISOString().split('T')[0]
+  }
+
+  async function createBooking(
+    bizUserId: number,
+    creatorId: number,
+    collabType: 'paid' | 'barter' | 'hybrid',
+    offeredAmount: number,
+    offerDetails: string,
+    message: string,
+    termsText: string,
+    items: CampaignItemInput[]
+  ): Promise<number> {
+    return withTransaction(bizUserId, async (client) => {
+      const res = await client.query<{ request_id: number }>(
+        `SELECT request_id FROM fn_create_campaign_request($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+        [
+          bizUserId,
+          creatorId,
+          collabType,
+          offeredAmount,
+          offerDetails,
+          message,
+          termsText,
+          GUIDELINES_VERSION,
+          JSON.stringify(items),
+        ]
+      )
+      return res.rows[0].request_id
+    })
+  }
+
+  async function getActiveItems(requestId: number) {
+    const res = await query<{ item_id: number; platform: 'instagram' | 'youtube'; item_type: string }>(
+      `SELECT ai.item_id, ai.platform, ai.item_type
+       FROM agreement_items ai
+       JOIN agreements a ON ai.agreement_id = a.agreement_id
+       WHERE a.request_id = $1 AND a.status <> 'superseded'
+       ORDER BY ai.sort_order ASC`,
+      [requestId]
+    )
+    return res.rows
+  }
+
+  async function signAgreement(requestId: number, creatorUserId: number) {
+    await withTransaction(creatorUserId, async (client) => {
+      await client.query(`SELECT fn_sign_agreement($1, $2)`, [requestId, creatorUserId])
+    })
+  }
+
+  async function requestChanges(requestId: number, creatorUserId: number, note: string) {
+    await withTransaction(creatorUserId, async (client) => {
+      await client.query(`SELECT fn_request_agreement_changes($1, $2, $3)`, [requestId, creatorUserId, note])
+    })
+  }
+
+  async function reviseAgreement(
+    requestId: number,
+    bizUserId: number,
+    collabType: 'paid' | 'barter' | 'hybrid',
+    offeredAmount: number,
+    termsText: string,
+    items: CampaignItemInput[]
+  ) {
+    await withTransaction(bizUserId, async (client) => {
+      await client.query(`SELECT fn_revise_agreement($1, $2, $3, $4, $5, $6, $7::jsonb)`, [
+        requestId,
+        bizUserId,
+        collabType,
+        offeredAmount,
+        termsText,
+        GUIDELINES_VERSION,
+        JSON.stringify(items),
+      ])
+    })
+  }
+
+  async function rejectRequest(requestId: number, creatorId: number, creatorUserId: number) {
+    await withTransaction(creatorUserId, async (client) => {
+      await client.query(`SELECT fn_respond_to_request($1, $2, 'reject')`, [requestId, creatorId])
+    })
+  }
+
+  async function setDeadline(requestId: number, bizUserId: number, deadlineDate: string) {
+    await withTransaction(bizUserId, async (client) => {
+      await client.query(`SELECT fn_set_campaign_deadline($1, $2, $3::date)`, [requestId, bizUserId, deadlineDate])
+    })
+  }
+
+  async function submitDeliverable(
+    requestId: number,
+    itemId: number,
+    creatorUserId: number,
+    postUrl: string
+  ): Promise<number> {
+    return withTransaction(creatorUserId, async (client) => {
+      const res = await client.query<{ submission_id: number }>(
+        `SELECT submission_id FROM fn_submit_deliverable($1, $2, $3, $4)`,
+        [requestId, itemId, creatorUserId, postUrl]
+      )
+      return res.rows[0].submission_id
+    })
+  }
+
+  async function reviewDeliverable(
+    submissionId: number,
+    bizUserId: number,
+    decision: 'approve' | 'revision_requested',
+    note?: string
+  ) {
+    await withTransaction(bizUserId, async (client) => {
+      await client.query(`SELECT fn_review_deliverable($1, $2, $3, $4)`, [
+        submissionId,
+        bizUserId,
+        decision,
+        note ?? null,
+      ])
+    })
+  }
+
+  async function completeRequest(requestId: number, bizId: number, bizUserId: number) {
+    await withTransaction(bizUserId, async (client) => {
+      await client.query(`SELECT fn_complete_request($1, $2)`, [requestId, bizId])
+    })
+  }
+
+  async function cancelRequest(requestId: number, actorUserId: number, reason?: string) {
+    await withTransaction(actorUserId, async (client) => {
+      await client.query(`SELECT fn_cancel_request($1, $2, $3)`, [requestId, actorUserId, reason ?? null])
+    })
+  }
+
+  async function raiseDispute(
+    requestId: number,
+    actorUserId: number,
+    reason: string,
+    evidenceUrls: string[] = []
+  ): Promise<number> {
+    return withTransaction(actorUserId, async (client) => {
+      const res = await client.query<{ dispute_id: number }>(
+        `SELECT dispute_id FROM fn_raise_dispute($1, $2, $3, $4::text[])`,
+        [requestId, actorUserId, reason, evidenceUrls]
+      )
+      return res.rows[0].dispute_id
+    })
+  }
+
+  async function respondDispute(disputeId: number, respondentUserId: number, statement: string) {
+    await withTransaction(respondentUserId, async (client) => {
+      await client.query(`SELECT fn_respond_to_dispute($1, $2, $3)`, [disputeId, respondentUserId, statement])
+    })
+  }
+
+  async function resolveDispute(
+    disputeId: number,
+    outcome: 'resume' | 'complete' | 'cancel',
+    faultyUserId: number | null,
+    adminNotes: string,
+    newDeadline?: string
+  ) {
+    await withTransaction(adminUserId, async (client) => {
+      await client.query(`SELECT fn_resolve_dispute($1, $2, $3, $4, $5, $6::date)`, [
+        disputeId,
+        adminUserId,
+        outcome,
+        faultyUserId,
+        adminNotes,
+        newDeadline ?? null,
+      ])
+    })
+  }
+
+  // Track active pending (businessId, creatorId) pairs to respect uq_requests_pending_pair
+  const pendingPairs = new Set<string>()
   interface SeededRequest {
     requestId: number
     businessUserId: number
     creatorUserId: number
-    status: string
   }
   const completedRequests: SeededRequest[] = []
+  const mustReviewBothDirections = new Set<number>()
 
-  const deliverablesPool = [
-    '1 Instagram Reel + 3 Stories showcasing weekend brunch menu',
-    '2 High-production Reels highlighting private villa architecture and pool',
-    '1 Sunset DJ teaser Reel + Instagram Story takeover',
-    '3 Curated fashion Stories promoting boutique resort pop-up',
-    '1 YouTube Shorts review + 1 Dedicated Reel for craft cocktails',
-    '1 Heritage walking tour Reel with Goan poee tasting',
-  ]
+  // =========================================================================
+  // 8. Dedicated Workflow Fixtures (all required stages, disputes & sanctions)
+  // =========================================================================
+  console.log('📜 Seeding deterministic campaign workflow stages, disputes & sanctions...')
 
-  for (let r = 0; r < targetRequestCount; r++) {
-    let biz = faker.helpers.arrayElement(allBusinesses)
-    let creator = faker.helpers.arrayElement(allCreators)
-    let pairKey = `${biz.businessId}-${creator.creatorId}`
+  const palmeira = allBusinesses[0] // Café Palmeira (Demo)
+  const solMirage = allBusinesses[1]
+  const spicePavilion = allBusinesses[2]
+  const villaTerra = allBusinesses[3]
+  const sourdough = allBusinesses[4]
 
-    // Ensure distinct (business, creator) pair per request to never violate uq_requests_pending_pair
-    let attempts = 0
-    while (usedPairs.has(pairKey) && attempts < 50) {
-      biz = faker.helpers.arrayElement(allBusinesses)
-      creator = faker.helpers.arrayElement(allCreators)
-      pairKey = `${biz.businessId}-${creator.creatorId}`
-      attempts++
-    }
-    usedPairs.add(pairKey)
+  const rahul = allCreators[0] // Rahul Naik (Demo)
+  const sneha = allCreators[1]
+  const rohan = allCreators[2]
+  const ananya = allCreators[3]
+  const kabir = allCreators[4]
+  const zoya = allCreators[5]
 
-    // Status distribution: ~30% completed, ~25% accepted, ~20% pending, ~15% rejected, ~10% cancelled
-    let targetStatus: 'pending' | 'accepted' | 'completed' | 'rejected' | 'cancelled'
+  // Special disciplinary cohort (non-demo users)
+  const penaltyCreator = allCreators[9] // Creator with an unpaid monetary penalty (still unrestricted)
+  const threeStrikesCreator = allCreators[10] // Creator with exactly 3 guilty findings (warnings 1..3)
+  const fourStrikesBusiness = allBusinesses[10] // Business with 4 guilty findings and NO linked non-warning sanction (flagged)
+  const tempBlockedCreator = allCreators[11] // Currently temp-blocked user
+
+  // Stage 1: Awaiting signature (pending + proposed v1) — Café Palmeira -> Sneha
+  await createBooking(
+    palmeira.userId,
+    sneha.creatorId,
+    'paid',
+    16000,
+    'Monsoon Estate Brunch Campaign',
+    'Would love to feature your coastal aesthetic for our Sunday brunch launch.',
+    'Creator will publish 1 Reel and 2 Stories within the agreed deadline with full brand tags.',
+    [
+      { item_type: 'reel', platform: 'instagram', description: '60s Sunday brunch tour Reel', sort_order: 1 },
+      { item_type: 'story', platform: 'instagram', description: '2 menu highlight Stories with location tag', sort_order: 2 },
+    ]
+  )
+  pendingPairs.add(`${palmeira.businessId}-${sneha.creatorId}`)
+
+  // Stage 2: Changes requested (pending + changes_requested v1) — Café Palmeira -> Rohan
+  const changesReqId = await createBooking(
+    palmeira.userId,
+    rohan.creatorId,
+    'hybrid',
+    8000,
+    'Sunrise Surf & Coffee Feature',
+    'Hybrid surf-club morning coffee barter + paid shoot.',
+    'Includes complimentary breakfast for two plus INR 8,000 fee for 1 Reel.',
+    [{ item_type: 'reel', platform: 'instagram', description: 'Morning surf & espresso Reel', sort_order: 1 }]
+  )
+  await requestChanges(changesReqId, rohan.userId, 'Please revise offered_amount to 10000 and add 1 Story item.')
+  pendingPairs.add(`${palmeira.businessId}-${rohan.creatorId}`)
+
+  // Stage 2b: Changes requested then revised to v2 with different amount (awaiting signature on v2) — Café Palmeira -> Ananya
+  const revisedPendingReqId = await createBooking(
+    palmeira.userId,
+    ananya.creatorId,
+    'paid',
+    10000,
+    'Coastal Resort Pop-Up Preview',
+    'Showcase our new Sunday pastry cart collaboration.',
+    'Initial v1 terms: INR 10,000 for 1 Reel.',
+    [{ item_type: 'reel', platform: 'instagram', description: 'Resort pastry pop-up Reel', sort_order: 1 }]
+  )
+  await requestChanges(revisedPendingReqId, ananya.userId, 'Adjust amount to INR 13,500 to include 1 launch Story.')
+  await reviseAgreement(
+    revisedPendingReqId,
+    palmeira.userId,
+    'paid',
+    13500,
+    'Revised v2 terms: INR 13,500 for 1 Instagram Reel and 1 launch Story.',
+    [
+      { item_type: 'reel', platform: 'instagram', description: 'Resort pastry pop-up Reel', sort_order: 1 },
+      { item_type: 'story', platform: 'instagram', description: 'Launch announcement Story', sort_order: 2 },
+    ]
+  )
+  pendingPairs.add(`${palmeira.businessId}-${ananya.creatorId}`)
+
+  // Stage 2c + 3: Changes requested -> revised v2 -> Signed with NO deadline & 8 days old (escalate prompt) — Sol & Mirage -> Rahul
+  const noDeadlineReqId = await createBooking(
+    solMirage.userId,
+    rahul.creatorId,
+    'paid',
+    12000,
+    'Sunset Sundowner Tasting',
+    'Capturing golden hour cocktails and seafood platter.',
+    'Initial v1 terms for sunset tasting coverage.',
+    [{ item_type: 'reel', platform: 'instagram', description: 'Sunset tasting Reel', sort_order: 1 }]
+  )
+  await requestChanges(noDeadlineReqId, rahul.userId, 'Add a YouTube Shorts deliverable and update rate to 15000.')
+  await reviseAgreement(
+    noDeadlineReqId,
+    solMirage.userId,
+    'paid',
+    15000,
+    'Revised v2 terms: INR 15,000 for 1 Instagram Reel and 1 YouTube Short.',
+    [
+      { item_type: 'reel', platform: 'instagram', description: 'Sunset tasting Reel', sort_order: 1 },
+      { item_type: 'video', platform: 'youtube', description: 'YouTube Short seafood tasting', sort_order: 2 },
+    ]
+  )
+  await signAgreement(noDeadlineReqId, rahul.userId)
+  // SEED-ONLY backdate to 8 days ago so creator sees the 7-day missing-deadline escalate prompt
+  await backdateCampaignTimestamps(noDeadlineReqId, 8)
+
+  // Stage 3b: Signed with NO deadline (fresh) — Villa Terra -> Kabir
+  const freshNoDeadlineReqId = await createBooking(
+    villaTerra.userId,
+    kabir.creatorId,
+    'paid',
+    22000,
+    'Heritage Pool Villa Drone Showcase',
+    'Looking for aerial cinematography of our Assagao villa.',
+    'INR 22,000 for 1 drone Reel and 1 YouTube tour video.',
+    [
+      { item_type: 'reel', platform: 'instagram', description: 'Aerial villa twilight Reel', sort_order: 1 },
+      { item_type: 'video', platform: 'youtube', description: '2-minute villa walkthrough', sort_order: 2 },
+    ]
+  )
+  await signAgreement(freshNoDeadlineReqId, kabir.userId)
+
+  // Stage 4/5: In progress with some items approved — Café Palmeira -> Rahul
+  const inProgressReqId = await createBooking(
+    palmeira.userId,
+    rahul.creatorId,
+    'paid',
+    18000,
+    'Artisan Sourdough & Cold Brew Series',
+    'Multi-platform launch across Instagram and YouTube.',
+    'INR 18,000 for 1 Instagram Reel (approved), 1 Instagram Story (submitted), and 1 YouTube Video (pending).',
+    [
+      { item_type: 'reel', platform: 'instagram', description: 'Artisan sourdough baking Reel', sort_order: 1 },
+      { item_type: 'story', platform: 'instagram', description: 'Cold brew pouring Story set', sort_order: 2 },
+      { item_type: 'video', platform: 'youtube', description: 'Full cafe review YouTube Short', sort_order: 3 },
+    ]
+  )
+  await signAgreement(inProgressReqId, rahul.userId)
+  await setDeadline(inProgressReqId, palmeira.userId, futureDateStr(14))
+  const inProgItems = await getActiveItems(inProgressReqId)
+  const sub1 = await submitDeliverable(
+    inProgressReqId,
+    inProgItems[0].item_id,
+    rahul.userId,
+    nextPostUrl('instagram', 'palmeira_reel')
+  )
+  await reviewDeliverable(sub1, palmeira.userId, 'approve', 'Crisp transitions and great lighting!')
+  const sub2 = await submitDeliverable(
+    inProgressReqId,
+    inProgItems[1].item_id,
+    rahul.userId,
+    nextPostUrl('instagram', 'palmeira_story_rev')
+  )
+  await reviewDeliverable(sub2, palmeira.userId, 'revision_requested', 'Please add swipe-up reservation link.')
+  // Resubmit the SAME URL after revision_requested (exercises partial unique index)
+  await submitDeliverable(
+    inProgressReqId,
+    inProgItems[1].item_id,
+    rahul.userId,
+    `https://instagram.com/p/goa_palmeira_story_rev_${urlCounter - 1}`
+  )
+
+  // Stage 5a: Submission waiting 8 days for review (escalate prompt, future deadline) — Sourdough Deli -> Rahul
+  const waitingReviewReqId = await createBooking(
+    sourdough.userId,
+    rahul.creatorId,
+    'paid',
+    11500,
+    'Monsoon Bakehouse Tasting Reel',
+    'Cover our rainy-day pastry tasting table.',
+    'INR 11,500 for 1 Instagram Reel reviewed within 7 days of upload.',
+    [{ item_type: 'reel', platform: 'instagram', description: 'Bakehouse tasting Reel', sort_order: 1 }]
+  )
+  await signAgreement(waitingReviewReqId, rahul.userId)
+  await setDeadline(waitingReviewReqId, sourdough.userId, futureDateStr(12))
+  const waitingItems = await getActiveItems(waitingReviewReqId)
+  const waitingSubId = await submitDeliverable(
+    waitingReviewReqId,
+    waitingItems[0].item_id,
+    rahul.userId,
+    nextPostUrl('instagram', 'waiting_review')
+  )
+  // SEED-ONLY backdate to 10 days ago for campaign + 8 days ago for unreviewed submission
+  await backdateCampaignTimestamps(waitingReviewReqId, 10, 12, false)
+  await backdateSubmissionSubmittedAt(waitingSubId, waitingReviewReqId, 8)
+
+  // Stage 5b: Overdue campaign (accepted, past Asia/Kolkata deadline) — Spice Pavilion -> Rahul
+  const overdueReqId = await createBooking(
+    spicePavilion.userId,
+    rahul.creatorId,
+    'paid',
+    14000,
+    'Konkani Seafood Thali Launch',
+    'Weekend seafood tasting showcase.',
+    'INR 14,000 for 1 Reel and 1 Post by the set deadline.',
+    [
+      { item_type: 'reel', platform: 'instagram', description: 'Seafood thali Reel', sort_order: 1 },
+      { item_type: 'post', platform: 'instagram', description: 'Carousel of 5 signature dishes', sort_order: 2 },
+    ]
+  )
+  await signAgreement(overdueReqId, rahul.userId)
+  await setDeadline(overdueReqId, spicePavilion.userId, futureDateStr(10))
+  const overdueItems = await getActiveItems(overdueReqId)
+  await submitDeliverable(overdueReqId, overdueItems[0].item_id, rahul.userId, nextPostUrl('instagram', 'overdue'))
+  // SEED-ONLY backdate campaign & set deadline to 3 days ago in Asia/Kolkata
+  await backdateCampaignTimestamps(overdueReqId, 18, -3, false)
+
+  // Stage 6/7: Completed campaign (with approved deliverables & GUARANTEED mutual reviews) — Café Palmeira -> Rahul
+  const completedDemoReqId = await createBooking(
+    palmeira.userId,
+    rahul.creatorId,
+    'paid',
+    15000,
+    'Monsoon Coffee Pairing Campaign',
+    'Highlight our single-origin Chikmagalur pour-overs.',
+    'INR 15,000 paid upon approval of 1 Reel and 1 YouTube video.',
+    [
+      { item_type: 'reel', platform: 'instagram', description: 'Pour-over coffee Reel', sort_order: 1 },
+      { item_type: 'video', platform: 'youtube', description: 'Cafe tasting mini-vlog', sort_order: 2 },
+    ]
+  )
+  await signAgreement(completedDemoReqId, rahul.userId)
+  await setDeadline(completedDemoReqId, palmeira.userId, futureDateStr(12))
+  for (const item of await getActiveItems(completedDemoReqId)) {
+    const subId = await submitDeliverable(
+      completedDemoReqId,
+      item.item_id,
+      rahul.userId,
+      nextPostUrl(item.platform, 'done')
+    )
+    await reviewDeliverable(subId, palmeira.userId, 'approve', 'Delivered cleanly and on brand.')
+  }
+  await completeRequest(completedDemoReqId, palmeira.businessId, palmeira.userId)
+  completedRequests.push({
+    requestId: completedDemoReqId,
+    businessUserId: palmeira.userId,
+    creatorUserId: rahul.userId,
+  })
+  mustReviewBothDirections.add(completedDemoReqId)
+  await backdateCampaignTimestamps(completedDemoReqId, 25)
+
+  // Stage 8a: Cancelled (pending withdrawn by business) — Sourdough Deli -> Ananya
+  const withdrawnReqId = await createBooking(
+    sourdough.userId,
+    ananya.creatorId,
+    'barter',
+    0,
+    'Weekend Bakery Barter Pop-Up',
+    'Complimentary brunch box in exchange for 1 Story.',
+    'Barter arrangement for 1 Instagram Story.',
+    [{ item_type: 'story', platform: 'instagram', description: 'Pastry box unboxing Story', sort_order: 1 }]
+  )
+  await cancelRequest(withdrawnReqId, sourdough.userId)
+
+  // Stage 8b: Cancelled after signing (accepted cancelled with reason) — Café Palmeira -> Zoya
+  const cancelAcceptedReqId = await createBooking(
+    palmeira.userId,
+    zoya.creatorId,
+    'paid',
+    11000,
+    'Evening Acoustic Session Reel',
+    'Capture Friday night live acoustics.',
+    'INR 11,000 for 1 Reel.',
+    [{ item_type: 'reel', platform: 'instagram', description: 'Acoustic night highlight Reel', sort_order: 1 }]
+  )
+  await signAgreement(cancelAcceptedReqId, zoya.userId)
+  await cancelRequest(cancelAcceptedReqId, zoya.userId, 'Scheduling conflict with festival set in Vagator')
+
+  // Stage 9: Rejected campaign — Café Palmeira -> Kabir & Spice Pavilion -> Ananya
+  const rejectedDemoBizReqId = await createBooking(
+    palmeira.userId,
+    kabir.creatorId,
+    'paid',
+    9000,
+    'Monsoon Patio Drone Clip',
+    'Short vertical drone reel.',
+    'INR 9,000 for 1 Reel.',
+    [{ item_type: 'reel', platform: 'instagram', description: 'Patio aerial Reel', sort_order: 1 }]
+  )
+  await rejectRequest(rejectedDemoBizReqId, kabir.creatorId, kabir.userId)
+
+  const rejectedDemoReqId = await createBooking(
+    spicePavilion.userId,
+    ananya.creatorId,
+    'paid',
+    9500,
+    'Festive Lookbook Shoot',
+    'Heritage villa shoot in Assagao.',
+    'INR 9,500 for 1 Reel.',
+    [{ item_type: 'reel', platform: 'instagram', description: 'Festive lookbook Reel', sort_order: 1 }]
+  )
+  await rejectRequest(rejectedDemoReqId, ananya.creatorId, ananya.userId)
+
+  // =========================================================================
+  // 9. Disputes & Sanctions Scenarios (exact prompt requirements)
+  // =========================================================================
+
+  // Two OPEN disputes:
+  // Open Dispute #1: Few hours left in the 72-hour response window (68h elapsed = 4h left, no response yet) — Villa Terra -> Zoya
+  const openDispReq1 = await createBooking(
+    villaTerra.userId,
+    zoya.creatorId,
+    'paid',
+    19000,
+    'Poolside DJ Sunset Session',
+    'Live poolside set and coverage.',
+    'INR 19,000 for 1 Reel and 1 Story.',
+    [
+      { item_type: 'reel', platform: 'instagram', description: 'Poolside DJ Reel', sort_order: 1 },
+      { item_type: 'story', platform: 'instagram', description: 'Live set Story sequence', sort_order: 2 },
+    ]
+  )
+  await signAgreement(openDispReq1, zoya.userId)
+  await setDeadline(openDispReq1, villaTerra.userId, futureDateStr(7))
+  const openDispId1 = await raiseDispute(
+    openDispReq1,
+    villaTerra.userId,
+    'Creator has not confirmed shoot attendance 48 hours before event.',
+    ['https://instagram.com/p/villa_terra_schedule_note']
+  )
+  await backdateCampaignTimestamps(openDispReq1, 5)
+  await backdateDisputeRaisedAt(openDispId1, openDispReq1, 68)
+
+  // Open Dispute #2: Past 72 hours with NO response (80h elapsed, respondent_responded_at IS NULL) — Sol & Mirage -> Ananya
+  const openDispReq2 = await createBooking(
+    solMirage.userId,
+    ananya.creatorId,
+    'paid',
+    13000,
+    'Resort Wear Sunset Showcase',
+    'Golden hour shoot at Vagator cliff.',
+    'INR 13,000 for 1 Reel.',
+    [{ item_type: 'reel', platform: 'instagram', description: 'Resort wear sunset Reel', sort_order: 1 }]
+  )
+  await signAgreement(openDispReq2, ananya.userId)
+  await setDeadline(openDispReq2, solMirage.userId, futureDateStr(10))
+  const disp2Items = await getActiveItems(openDispReq2)
+  await submitDeliverable(openDispReq2, disp2Items[0].item_id, ananya.userId, nextPostUrl('instagram', 'disp2'))
+  const openDispId2 = await raiseDispute(
+    openDispReq2,
+    ananya.userId,
+    'Business requested off-scope edits not listed in signed agreement.',
+    ['https://instagram.com/p/ananya_scope_evidence']
+  )
+  await backdateCampaignTimestamps(openDispReq2, 6)
+  await backdateDisputeRaisedAt(openDispId2, openDispReq2, 80)
+
+  // One resolved dispute that issued a warning (Warning 1 of 3) — allBusinesses[8] vs allCreators[8]
+  const warnBiz = allBusinesses[8]
+  const warnCreator = allCreators[8]
+  const warnReqId = await createBooking(
+    warnBiz.userId,
+    warnCreator.creatorId,
+    'paid',
+    8500,
+    'Coastal Cafe Tasting',
+    'Weekend tasting campaign.',
+    'INR 8,500 for 1 Reel.',
+    [{ item_type: 'reel', platform: 'instagram', description: 'Coastal tasting Reel', sort_order: 1 }]
+  )
+  await signAgreement(warnReqId, warnCreator.userId)
+  await setDeadline(warnReqId, warnBiz.userId, futureDateStr(9))
+  const warnDispId = await raiseDispute(
+    warnReqId,
+    warnBiz.userId,
+    'Deliverable missed agreed brand mention in audio/caption.',
+    ['https://instagram.com/p/warn_evidence_1']
+  )
+  await respondDispute(warnDispId, warnCreator.userId, 'Oversight during final export; acknowledged.')
+  await resolveDispute(
+    warnDispId,
+    'cancel',
+    warnCreator.userId,
+    'Creator acknowledged omission of mandatory brand disclosure.'
+  )
+
+  // One creator with EXACTLY 3 guilty findings (warnings 1..3, NOT flagged)
+  for (let k = 1; k <= 3; k++) {
+    const b = allBusinesses[12 + k]
+    const reqId = await createBooking(
+      b.userId,
+      threeStrikesCreator.creatorId,
+      'paid',
+      7000 + k * 500,
+      `Three-Strikes Creator Campaign #${k}`,
+      'Campaign subject to dispute tracking.',
+      `Contract terms for three-strikes test campaign #${k}.`,
+      [{ item_type: 'reel', platform: 'instagram', description: `Deliverable Reel #${k}`, sort_order: 1 }]
+    )
+    await signAgreement(reqId, threeStrikesCreator.userId)
+    await setDeadline(reqId, b.userId, futureDateStr(10 + k))
+    const dId = await raiseDispute(
+      reqId,
+      b.userId,
+      `Failure to deliver agreed Reel #${k} before shoot wrap`,
+      [`https://instagram.com/p/three_strikes_ev_${k}`]
+    )
+    await respondDispute(dId, threeStrikesCreator.userId, `Delay explanation for finding #${k}`)
+    await resolveDispute(
+      dId,
+      'cancel',
+      threeStrikesCreator.userId,
+      `Guilty finding ${k} of 3 recorded for missed delivery.`
+    )
+  }
+
+  // One business with 4 guilty findings and NO non-warning sanction (flagged: needs_sanction_review = true)
+  for (let k = 1; k <= 4; k++) {
+    const c = allCreators[12 + k]
+    const reqId = await createBooking(
+      fourStrikesBusiness.userId,
+      c.creatorId,
+      'paid',
+      9000 + k * 500,
+      `Four-Strikes Business Campaign #${k}`,
+      'Campaign subject to repeat-offender review.',
+      `Contract terms for four-strikes business campaign #${k}.`,
+      [{ item_type: 'reel', platform: 'instagram', description: `Sponsored Reel #${k}`, sort_order: 1 }]
+    )
+    await signAgreement(reqId, c.userId)
+    await setDeadline(reqId, fourStrikesBusiness.userId, futureDateStr(12 + k))
+    const items = await getActiveItems(reqId)
+    await submitDeliverable(reqId, items[0].item_id, c.userId, nextPostUrl('instagram', `biz4_${k}`))
+    const dId = await raiseDispute(
+      reqId,
+      c.userId,
+      `Business refused to review submitted work and demanded free extra edits (#${k})`,
+      [`https://instagram.com/p/four_strikes_ev_${k}`]
+    )
+    await respondDispute(dId, fourStrikesBusiness.userId, `Business response on dispute #${k}`)
+    await resolveDispute(
+      dId,
+      'complete',
+      fourStrikesBusiness.userId,
+      `Guilty finding #${k}: business withheld approval despite compliant submission.`
+    )
+    completedRequests.push({
+      requestId: reqId,
+      businessUserId: fourStrikesBusiness.userId,
+      creatorUserId: c.userId,
+    })
+  }
+
+  // One unpaid penalty (recorded obligation; user remains unrestricted!) — allBusinesses[9] vs penaltyCreator
+  const penaltyBiz = allBusinesses[9]
+  const penaltyReqId = await createBooking(
+    penaltyBiz.userId,
+    penaltyCreator.creatorId,
+    'paid',
+    12500,
+    'Heritage Courtyard Launch Reel',
+    'Timed promotional launch campaign.',
+    'INR 12,500 for 1 launch Reel with agreed turnaround.',
+    [{ item_type: 'reel', platform: 'instagram', description: 'Courtyard launch Reel', sort_order: 1 }]
+  )
+  await signAgreement(penaltyReqId, penaltyCreator.userId)
+  await setDeadline(penaltyReqId, penaltyBiz.userId, futureDateStr(8))
+  const penaltyDispId = await raiseDispute(
+    penaltyReqId,
+    penaltyBiz.userId,
+    'Creator missed timed launch campaign window after prop shipping.',
+    ['https://instagram.com/p/penalty_prop_receipt']
+  )
+  await respondDispute(penaltyDispId, penaltyCreator.userId, 'Accepted responsibility for missed launch window.')
+  await resolveDispute(
+    penaltyDispId,
+    'cancel',
+    penaltyCreator.userId,
+    'Resolved with contractual reimbursement penalty recorded.'
+  )
+  await withTransaction(adminUserId, async (client) => {
+    await client.query(
+      `SELECT fn_impose_sanction($1, $2, 'penalty', $3, $4, NULL, 2500)`,
+      [
+        penaltyCreator.userId,
+        adminUserId,
+        'Unpaid penalty of INR 2,500 for missed timed launch window.',
+        penaltyDispId,
+      ]
+    )
+  })
+
+  // One pending campaign AND one accepted campaign whose counterpart is temporarily blocked
+  await createBooking(
+    villaTerra.userId,
+    tempBlockedCreator.creatorId,
+    'paid',
+    9800,
+    'Boutique Stay Reel (Pending Counterpart Blocked)',
+    'Proposal sent before creator restriction took effect.',
+    'INR 9,800 for 1 Instagram Reel.',
+    [{ item_type: 'reel', platform: 'instagram', description: 'Boutique stay Reel', sort_order: 1 }]
+  )
+  pendingPairs.add(`${villaTerra.businessId}-${tempBlockedCreator.creatorId}`)
+
+  const blockedOpenCampaignReqId = await createBooking(
+    palmeira.userId,
+    tempBlockedCreator.creatorId,
+    'paid',
+    10500,
+    'Coastal Tasting Reel (Blocked Counterpart Demo)',
+    'Accepted campaign prior to creator temporary block.',
+    'INR 10,500 for 1 Instagram Reel.',
+    [{ item_type: 'reel', platform: 'instagram', description: 'Tasting Reel', sort_order: 1 }]
+  )
+  await signAgreement(blockedOpenCampaignReqId, tempBlockedCreator.userId)
+  await setDeadline(blockedOpenCampaignReqId, palmeira.userId, futureDateStr(15))
+
+  await withTransaction(adminUserId, async (client) => {
+    await client.query(
+      `SELECT fn_impose_sanction($1, $2, 'temporary_block', $3, NULL, now() + interval '14 days', NULL)`,
+      [
+        tempBlockedCreator.userId,
+        adminUserId,
+        'Temporary 14-day block due to repeated off-platform solicitation.',
+      ]
+    )
+  })
+
+  // =========================================================================
+  // 10. Bulk Managed Campaigns (~360 historical/active requests via PL/pgSQL)
+  // =========================================================================
+  console.log('🤝 Seeding ~360 additional managed campaigns across all lifecycle stages...')
+  const targetBulkCount = 360
+
+  // Keep special disciplinary/blocked/curated accounts out of random bulk noise where helpful
+  const bulkBusinesses = allBusinesses.filter((b) => b.businessId !== fourStrikesBusiness.businessId)
+  const bulkCreators = allCreators.filter(
+    (c) =>
+      c.creatorId !== tempBlockedCreator.creatorId &&
+      c.creatorId !== threeStrikesCreator.creatorId &&
+      c.creatorId !== penaltyCreator.creatorId
+  )
+
+  for (let r = 0; r < targetBulkCount; r++) {
+    const biz = faker.helpers.arrayElement(bulkBusinesses)
+    const creator = faker.helpers.arrayElement(bulkCreators)
+    const pairKey = `${biz.businessId}-${creator.creatorId}`
+
     const statusRoll = faker.number.float({ min: 0, max: 100 })
-    if (statusRoll < 30) {
-      targetStatus = 'completed'
-    } else if (statusRoll < 55) {
-      targetStatus = 'accepted'
-    } else if (statusRoll < 75) {
-      targetStatus = 'pending'
-    } else if (statusRoll < 90) {
-      targetStatus = 'rejected'
-    } else {
-      targetStatus = 'cancelled'
+    let targetStatus: 'pending' | 'accepted' | 'completed' | 'rejected' | 'cancelled'
+    if (statusRoll < 35) targetStatus = 'completed'
+    else if (statusRoll < 60) targetStatus = 'accepted'
+    else if (statusRoll < 75) targetStatus = 'pending'
+    else if (statusRoll < 88) targetStatus = 'rejected'
+    else targetStatus = 'cancelled'
+
+    // Skip if this would create a second pending request for the same (business, creator)
+    if (pendingPairs.has(pairKey)) {
+      continue
     }
 
-    // Collab type & amount
     const collabType = faker.helpers.arrayElement(['paid', 'paid', 'barter', 'hybrid']) as 'paid' | 'barter' | 'hybrid'
     const offeredAmount =
       collabType === 'barter'
         ? 0
-        : Math.max(creator.minRate || 5000, faker.number.int({ min: 5000, max: 40000 }))
+        : Math.max(creator.minRate || 5000, faker.number.int({ min: 5000, max: 35000 }))
 
-    // Timing
-    const daysAgo = faker.number.int({ min: 5, max: 180 })
-    const requestedAt = new Date(now.getTime() - daysAgo * 86400000)
-    // Trigger constraint: deadline MUST be > CURRENT_DATE at INSERT time
-    const futureDeadline = new Date(now.getTime() + faker.number.int({ min: 10, max: 60 }) * 86400000)
-    const deliverables = faker.helpers.arrayElement(deliverablesPool)
+    const items: CampaignItemInput[] =
+      r % 3 === 0
+        ? [
+            { item_type: 'reel', platform: 'instagram', description: 'Primary brand showcase Reel', sort_order: 1 },
+            { item_type: 'story', platform: 'instagram', description: 'Behind-the-scenes Stories', sort_order: 2 },
+          ]
+        : [{ item_type: 'reel', platform: 'instagram', description: 'Dedicated promotional Reel', sort_order: 1 }]
 
-    // Step 1: Insert strictly as 'pending' to satisfy fn_collab_request_guard trigger
-    const reqRes = await query<{ request_id: number }>(
-      `INSERT INTO collaboration_requests (
-         business_id, creator_id, collab_type, offered_amount, deliverables,
-         deadline, status, requested_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7) RETURNING request_id`,
-      [
-        biz.businessId,
-        creator.creatorId,
-        collabType,
-        offeredAmount,
-        deliverables,
-        futureDeadline.toISOString().split('T')[0],
-        requestedAt.toISOString(),
-      ]
+    const reqId = await createBooking(
+      biz.userId,
+      creator.creatorId,
+      collabType,
+      offeredAmount,
+      `GoaConnect Campaign #${r + 1}`,
+      'Structured campaign proposal generated for GoaConnect marketplace.',
+      `Standard campaign terms for ${biz.businessName} x ${creator.fullName}.`,
+      items
     )
-    const reqId = reqRes.rows[0].request_id
 
-    // Step 2: Transition through state machine triggers
-    const respondedAt = new Date(requestedAt.getTime() + faker.number.int({ min: 1, max: 3 }) * 86400000)
+    const daysAgo = faker.number.int({ min: 4, max: 165 })
 
-    if (targetStatus === 'rejected') {
-      await query(
-        `UPDATE collaboration_requests SET status = 'rejected', responded_at = $1 WHERE request_id = $2`,
-        [respondedAt.toISOString(), reqId]
-      )
+    if (targetStatus === 'pending') {
+      pendingPairs.add(pairKey)
+      if (r % 4 === 0) {
+        await requestChanges(reqId, creator.userId, 'Could we shift the deliverable format slightly?')
+      }
+      await backdateCampaignTimestamps(reqId, daysAgo)
+    } else if (targetStatus === 'rejected') {
+      await rejectRequest(reqId, creator.creatorId, creator.userId)
+      await backdateCampaignTimestamps(reqId, daysAgo)
     } else if (targetStatus === 'cancelled') {
-      await query(
-        `UPDATE collaboration_requests SET status = 'cancelled' WHERE request_id = $1`,
-        [reqId]
-      )
+      if (r % 2 === 0) {
+        await cancelRequest(reqId, biz.userId)
+      } else {
+        await signAgreement(reqId, creator.userId)
+        await cancelRequest(reqId, creator.userId, 'Rescheduled seasonal campaign window')
+      }
+      await backdateCampaignTimestamps(reqId, daysAgo)
     } else if (targetStatus === 'accepted') {
-      await query(
-        `UPDATE collaboration_requests SET status = 'accepted', responded_at = $1 WHERE request_id = $2`,
-        [respondedAt.toISOString(), reqId]
-      )
-    } else if (targetStatus === 'completed') {
-      // Transition pending -> accepted -> completed
-      await query(
-        `UPDATE collaboration_requests SET status = 'accepted', responded_at = $1 WHERE request_id = $2`,
-        [respondedAt.toISOString(), reqId]
-      )
-      await query(
-        `UPDATE collaboration_requests SET status = 'completed' WHERE request_id = $1`,
-        [reqId]
-      )
+      await signAgreement(reqId, creator.userId)
+      await setDeadline(reqId, biz.userId, futureDateStr(faker.number.int({ min: 7, max: 45 })))
+      const reqItems = await getActiveItems(reqId)
+      if (reqItems.length > 0 && r % 2 === 0) {
+        const subId = await submitDeliverable(
+          reqId,
+          reqItems[0].item_id,
+          creator.userId,
+          nextPostUrl(reqItems[0].platform, `bulk_${r}`)
+        )
+        if (r % 4 === 0) {
+          await reviewDeliverable(subId, biz.userId, 'approve', 'Looks great!')
+        }
+      }
+      await backdateCampaignTimestamps(reqId, daysAgo, undefined, false)
+    } else {
+      // completed
+      await signAgreement(reqId, creator.userId)
+      await setDeadline(reqId, biz.userId, futureDateStr(faker.number.int({ min: 7, max: 45 })))
+      for (const item of await getActiveItems(reqId)) {
+        const subId = await submitDeliverable(
+          reqId,
+          item.item_id,
+          creator.userId,
+          nextPostUrl(item.platform, `bulk_done_${r}`)
+        )
+        await reviewDeliverable(subId, biz.userId, 'approve', 'Approved deliverable.')
+      }
+      await completeRequest(reqId, biz.businessId, biz.userId)
+      await backdateCampaignTimestamps(reqId, daysAgo)
       completedRequests.push({
         requestId: reqId,
         businessUserId: biz.userId,
         creatorUserId: creator.userId,
-        status: 'completed',
       })
     }
   }
 
-  // 9. Reviews: Insert ONLY on completed requests between matching business and creator
+  // 11. Reviews: Insert ONLY on completed requests between matching business and creator
   console.log(`⭐ Seeding reviews on ${completedRequests.length} completed requests...`)
   const reviewCommentsBiz = [
     'Exceptional content quality! Drove massive footfall to our weekend event.',
@@ -679,35 +1480,35 @@ export async function seedDatabase() {
   ]
 
   for (const req of completedRequests) {
-    // Business reviews Creator (70% probability)
-    if (faker.datatype.boolean(0.7)) {
-      const rating = faker.helpers.arrayElement([4, 5, 5, 5, 4, 3])
+    const forceBoth = mustReviewBothDirections.has(req.requestId)
+    if (forceBoth || faker.datatype.boolean(0.7)) {
+      const rating = forceBoth ? 5 : faker.helpers.arrayElement([4, 5, 5, 5, 4, 3])
       const comment = faker.helpers.arrayElement(reviewCommentsBiz)
       await query(
         `INSERT INTO reviews (request_id, reviewer_id, reviewee_id, rating, comment)
-         VALUES ($1, $2, $3, $4, $5)`,
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (request_id, reviewer_id) DO NOTHING`,
         [req.requestId, req.businessUserId, req.creatorUserId, rating, comment]
       )
     }
 
-    // Creator reviews Business (50% probability)
-    if (faker.datatype.boolean(0.5)) {
-      const rating = faker.helpers.arrayElement([4, 5, 5, 4])
+    if (forceBoth || faker.datatype.boolean(0.5)) {
+      const rating = forceBoth ? 5 : faker.helpers.arrayElement([4, 5, 5, 4])
       const comment = faker.helpers.arrayElement(reviewCommentsCreator)
       await query(
         `INSERT INTO reviews (request_id, reviewer_id, reviewee_id, rating, comment)
-         VALUES ($1, $2, $3, $4, $5)`,
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (request_id, reviewer_id) DO NOTHING`,
         [req.requestId, req.creatorUserId, req.businessUserId, rating, comment]
       )
     }
   }
 
-  // 10. Shortlists: Businesses shortlisting creators
+  // 12. Shortlists: Businesses shortlisting creators
   console.log('📌 Seeding business shortlists...')
-  const shortlistCount = 150
-  for (let s = 0; s < shortlistCount; s++) {
+  for (let s = 0; s < 150; s++) {
     const biz = faker.helpers.arrayElement(allBusinesses)
-    const creator = faker.helpers.arrayElement(allCreators)
+    const creator = faker.helpers.arrayElement(bulkCreators)
     await query(
       `INSERT INTO shortlists (business_id, creator_id)
        VALUES ($1, $2)
@@ -716,7 +1517,7 @@ export async function seedDatabase() {
     )
   }
 
-  // 11. Print row count for every table when finished
+  // 13. Print row counts for all 20 tables
   console.log('\n📊 Seeding complete! Verification Table Counts:')
   console.log('====================================================')
   const tables = [
@@ -727,6 +1528,12 @@ export async function seedDatabase() {
     'social_accounts',
     'creator_metrics',
     'collaboration_requests',
+    'agreements',
+    'agreement_items',
+    'deliverable_submissions',
+    'campaign_events',
+    'disputes',
+    'sanctions',
     'reviews',
     'shortlists',
     'locations',

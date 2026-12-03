@@ -6,20 +6,28 @@ import { usePathname, useRouter } from 'next/navigation'
 import {
     Anchor,
     BarChart3,
+    FileSearch,
     FileText,
+    Gavel,
     LayoutDashboard,
     LogOut,
     MapPin,
+    Menu,
+    ShieldAlert,
     ShieldCheck,
     Tags,
     Users,
+    X,
 } from 'lucide-react'
 import { AnimatedThemeToggler } from '@/registry/magicui/animated-theme-toggler'
 
 const navItems = [
     { href: '/admin', label: 'Overview', icon: LayoutDashboard, exact: true },
+    { href: '/admin/disputes', label: 'Disputes', icon: Gavel },
+    { href: '/admin/sanctions', label: 'Sanctions', icon: ShieldAlert },
     { href: '/admin/verifications', label: 'Verifications', icon: ShieldCheck },
     { href: '/admin/users', label: 'Users', icon: Users },
+    { href: '/admin/audit-log', label: 'Audit Log', icon: FileSearch },
     { href: '/admin/taxonomy', label: 'Taxonomy', icon: Tags },
     { href: '/admin/reports', label: 'Reports', icon: FileText },
 ]
@@ -29,6 +37,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     const router = useRouter()
     const [adminEmail, setAdminEmail] = useState<string | null>(null)
     const [authChecked, setAuthChecked] = useState(false)
+    const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
 
     useEffect(() => {
         fetch('/api/auth/me')
@@ -137,7 +146,15 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
             <div className="flex-1 flex flex-col min-w-0">
                 {/* TOP BAR */}
                 <header className="h-16 border-b border-border bg-card px-4 sm:px-8 flex items-center justify-between gap-4 sticky top-0 z-30">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2.5">
+                        <button
+                            type="button"
+                            onClick={() => setMobileMenuOpen(true)}
+                            aria-label="Open admin menu"
+                            className="md:hidden size-9 border border-border bg-background flex items-center justify-center text-foreground hover:bg-muted cursor-pointer"
+                        >
+                            <Menu className="size-4" />
+                        </button>
                         <ShieldCheck className="size-4 text-primary" />
                         <span className="text-xs font-bold uppercase tracking-wider text-primary">
                             GoaConnect Admin
@@ -149,12 +166,69 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
                             <span>Live System</span>
                         </div>
                         <AnimatedThemeToggler className="flex size-9 items-center justify-center border border-border bg-background text-foreground hover:bg-muted duration-150 cursor-pointer" />
-                        <div className="flex items-center gap-2 border border-border bg-background px-3 py-1.5 text-xs font-semibold text-foreground">
+                        <div className="hidden sm:flex items-center gap-2 border border-border bg-background px-3 py-1.5 text-xs font-semibold text-foreground">
                             <BarChart3 className="size-3.5 text-primary" />
                             <span>Admin Console</span>
                         </div>
                     </div>
                 </header>
+
+                {mobileMenuOpen && (
+                    <div className="fixed inset-0 z-50 md:hidden flex">
+                        <div
+                            className="fixed inset-0 bg-black/60"
+                            onClick={() => setMobileMenuOpen(false)}
+                        />
+                        <aside className="relative z-10 w-64 bg-card border-r border-border flex flex-col justify-between p-4 h-full overflow-y-auto">
+                            <div className="space-y-5">
+                                <div className="flex items-center justify-between border-b border-border pb-3">
+                                    <span className="text-xs font-bold uppercase tracking-widest text-primary">
+                                        ADMIN CONSOLE
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={() => setMobileMenuOpen(false)}
+                                        aria-label="Close admin menu"
+                                        className="size-7 border border-border flex items-center justify-center text-foreground"
+                                    >
+                                        <X className="size-4" />
+                                    </button>
+                                </div>
+                                <nav className="space-y-1">
+                                    {navItems.map((item) => {
+                                        const Icon = item.icon
+                                        const isActive = item.exact
+                                            ? pathname === item.href
+                                            : pathname === item.href || pathname.startsWith(item.href + '/')
+                                        return (
+                                            <Link
+                                                key={item.href}
+                                                href={item.href}
+                                                onClick={() => setMobileMenuOpen(false)}
+                                                className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-xs font-semibold transition-colors ${
+                                                    isActive
+                                                        ? 'bg-primary text-primary-foreground'
+                                                        : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                                                }`}
+                                            >
+                                                <Icon className="size-4" />
+                                                <span>{item.label}</span>
+                                            </Link>
+                                        )
+                                    })}
+                                </nav>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={handleLogout}
+                                className="mt-4 w-full border border-border bg-background py-2 text-xs font-semibold text-foreground flex items-center justify-center gap-2"
+                            >
+                                <LogOut className="size-3.5" />
+                                <span>Sign Out</span>
+                            </button>
+                        </aside>
+                    </div>
+                )}
 
                 <div className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto w-full space-y-0">
                     {children}

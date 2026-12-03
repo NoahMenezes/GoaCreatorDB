@@ -15,10 +15,33 @@ export async function GET(request: Request) {
 
   try {
     let sql = `
-      SELECT vc.*
+      SELECT
+        vc.*,
+        vp.agreement_id,
+        vp.agreement_version,
+        vp.agreement_status,
+        vp.business_signed_at,
+        vp.creator_signed_at,
+        vp.deadline_set_at,
+        vp.work_submitted_at,
+        vp.work_approved_at,
+        vp.completed_at,
+        vp.total_items,
+        vp.submitted_items,
+        vp.approved_items,
+        vp.revision_requested_items,
+        vp.is_overdue,
+        vp.has_open_dispute,
+        vp.open_dispute_id,
+        (SELECT d.respondent_id FROM disputes d WHERE d.dispute_id = vp.open_dispute_id AND d.respondent_responded_at IS NULL) AS awaiting_dispute_respondent_id,
+        vp.can_escalate_missing_deadline,
+        vp.can_escalate_unreviewed_submission,
+        vp.business_is_restricted,
+        vp.creator_is_restricted
       FROM v_collaborations vc
       JOIN businesses b ON vc.business_id = b.business_id
       JOIN creators c ON vc.creator_id = c.creator_id
+      LEFT JOIN v_campaign_progress vp ON vc.request_id = vp.request_id
     `
     const conditions: string[] = []
     const params: unknown[] = []

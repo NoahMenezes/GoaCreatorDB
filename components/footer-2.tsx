@@ -22,10 +22,10 @@ const creatorNiches = [
 
 const platformLinks = [
     { name: 'How It Works', href: '#how-it-works' },
-    { name: 'Brand Pricing', href: '#pricing' },
+    { name: 'Collaboration Guidelines', href: '/guidelines' },
+    { name: 'Terms & Review Notice', href: '/guidelines#terms' },
     { name: 'Creator Application', href: '/join?role=creator' },
     { name: 'Client Sign In', href: '/login' },
-    { name: 'Privacy & Terms', href: '#' },
 ]
 
 export default function Footer() {
@@ -135,7 +135,7 @@ export default function Footer() {
                 </div>
 
                 {/* Demo Data Notice */}
-                <div className="mt-8 py-2.5 px-4 border border-dashed border-border bg-muted/40 rounded-sm text-center text-xs text-muted-foreground">
+                <div className="mt-8 py-2.5 px-4 border border-dashed border-border bg-muted/40 text-center text-xs text-muted-foreground">
                     <span className="font-semibold text-foreground">Demo Data:</span> All business and creator profiles on this platform are simulated and fictional for demonstration and evaluation purposes.
                 </div>
 

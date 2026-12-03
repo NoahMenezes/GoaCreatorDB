@@ -2,22 +2,24 @@
 
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
-import { usePathname } from 'next/navigation'
+import { usePathname, useRouter } from 'next/navigation'
 import {
     Anchor,
-    Bell,
     Bookmark,
     Compass,
     LayoutDashboard,
     MapPin,
+    Menu,
     Plus,
     Search,
     Send,
-    ShieldCheck,
     Star,
     Store,
     X,
 } from 'lucide-react'
+import { BookingBriefDialog, BookingCreatorOption } from '@/components/requests/booking-brief-dialog'
+import { NotificationsBell } from '@/components/requests/notifications-bell'
+import { AnimatedThemeToggler } from '@/registry/magicui/animated-theme-toggler'
 
 export default function BusinessLayout({
     children,
@@ -25,114 +27,69 @@ export default function BusinessLayout({
     children: React.ReactNode
 }) {
     const pathname = usePathname()
+    const router = useRouter()
+    const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
     const [isCollabModalOpen, setIsCollabModalOpen] = useState(false)
-    const [selectedAddons, setSelectedAddons] = useState<string[]>(['reel'])
-    const [campaignBrief, setCampaignBrief] = useState(
-        'Monsoon Weekend Tasting Menu & Heritage Sourdough Walkthrough for Café Palmeira (Demo Fictional)'
-    )
-    const [selectedCreatorId, setSelectedCreatorId] = useState<number | ''>('')
-    const [availableCreators, setAvailableCreators] = useState<{ id: number; name: string }[]>([])
-    const [requestSuccess, setRequestSuccess] = useState(false)
-    const [requestSubmitting, setRequestSubmitting] = useState(false)
-    const [requestError, setRequestError] = useState<string | null>(null)
+    const [availableCreators, setAvailableCreators] = useState<BookingCreatorOption[]>([])
     const [searchQuery, setSearchQuery] = useState('')
     const [locationFilter, setLocationFilter] = useState('All Goa / North & South')
+    const [bizInfo, setBizInfo] = useState<{ name: string; location: string; initials: string }>({
+        name: 'Business Portal',
+        location: 'Goa, India',
+        initials: 'BP',
+    })
 
     useEffect(() => {
-        async function fetchModalCreators() {
+        async function fetchModalCreatorsAndProfile() {
             try {
-                const res = await fetch('/api/creators?limit=20')
-                if (res.ok) {
-                    const data = await res.json()
-                    if (Array.isArray(data.data) && data.data.length > 0) {
-                        const list = data.data.map((c: { id: number; creator_id: number; full_name: string; name: string }) => ({
-                            id: Number(c.creator_id || c.id),
-                            name: c.full_name || c.name || 'Creator',
-                        }))
+                const [creRes, meRes] = await Promise.all([
+                    fetch('/api/creators?limit=30'),
+                    fetch('/api/auth/me', { credentials: 'include' }),
+                ])
+                if (creRes.ok) {
+                    const data = await creRes.json()
+                    if (Array.isArray(data.data)) {
+                        const list: BookingCreatorOption[] = data.data.map(
+                            (c: {
+                                id: number
+                                creator_id: number
+                                full_name: string
+                                name: string
+                                min_paid_rate?: number | null
+                                accepts_barter?: boolean
+                            }) => ({
+                                creator_id: Number(c.creator_id || c.id),
+                                full_name: c.full_name || c.name || 'Creator',
+                                min_paid_rate: c.min_paid_rate ?? 14000,
+                                accepts_barter: Boolean(c.accepts_barter),
+                            })
+                        )
                         setAvailableCreators(list)
-                        setSelectedCreatorId(list[0].id)
+                    }
+                }
+                if (meRes.ok) {
+                    const meData = await meRes.json()
+                    const prof = meData.data?.profile
+                    if (prof?.business_name) {
+                        const initials = prof.business_name
+                            .split(' ')
+                            .map((w: string) => w[0])
+                            .slice(0, 2)
+                            .join('')
+                            .toUpperCase()
+                        setBizInfo({
+                            name: prof.business_name,
+                            location: prof.area_name ? `${prof.area_name}, Goa` : 'Goa, India',
+                            initials,
+                        })
                     }
                 }
             } catch (err) {
                 console.error('Failed to load creators for modal:', err)
             }
         }
-        fetchModalCreators()
+        fetchModalCreatorsAndProfile()
     }, [])
-
-    const baseRate = 14000
-    const addonPrices: Record<string, number> = {
-        reel: 0,
-        carousel: 6000,
-        stories: 4500,
-        license: 0,
-    }
-
-    const calculatedTotal =
-        baseRate +
-        selectedAddons.reduce((acc, curr) => acc + (addonPrices[curr] || 0), 0)
-
-    const toggleAddon = (id: string) => {
-        if (id === 'reel') return
-        setSelectedAddons((prev) =>
-            prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-        )
-    }
-
-    const handleSendRequest = async (e: React.FormEvent) => {
-        e.preventDefault()
-        if (!selectedCreatorId) {
-            setRequestError('Please select a creator to receive the proposal')
-            return
-        }
-
-        setRequestSubmitting(true)
-        setRequestError(null)
-
-        const selectedDeliverablesText = selectedAddons
-            .map((id) => {
-                if (id === 'reel') return '1 Dedicated Instagram Reel (30–60s)'
-                if (id === 'carousel') return 'Photo Carousel (6–10 slides)'
-                if (id === 'stories') return 'Story Sequence (3–5x frames)'
-                if (id === 'license') return 'Full Commercial License (6 Mos)'
-                return id
-            })
-            .join(', ')
-
-        const futureDeadline = new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0]
-
-        try {
-            const res = await fetch('/api/requests', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'include',
-                body: JSON.stringify({
-                    creator_id: Number(selectedCreatorId),
-                    collab_type: 'paid',
-                    offered_amount: calculatedTotal,
-                    offer_details: campaignBrief,
-                    deliverables: selectedDeliverablesText,
-                    deadline: futureDeadline,
-                    message: `Booking request from Café Palmeira (Demo Fictional): ${campaignBrief}`,
-                }),
-            })
-
-            const data = await res.json()
-            if (!res.ok || !data.success) {
-                throw new Error(data.error || 'Failed to submit collaboration request')
-            }
-
-            setRequestSuccess(true)
-            setTimeout(() => {
-                setIsCollabModalOpen(false)
-                setRequestSuccess(false)
-            }, 2000)
-        } catch (err) {
-            setRequestError(err instanceof Error ? err.message : 'Error sending request')
-        } finally {
-            setRequestSubmitting(false)
-        }
-    }
 
     const navItems = [
         { href: '/business/dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -197,9 +154,9 @@ export default function BusinessLayout({
                             <div className="size-9 bg-secondary text-secondary-foreground flex items-center justify-center shrink-0">
                                 <Store className="size-4.5" />
                             </div>
-                            <div className="text-left">
-                                <div className="text-xs font-bold text-foreground">Café Palmeira (Demo Fictional)</div>
-                                <div className="text-[11px] text-muted-foreground">Calangute, Goa</div>
+                            <div className="text-left min-w-0">
+                                <div className="text-xs font-bold text-foreground truncate">{bizInfo.name}</div>
+                                <div className="text-[11px] text-muted-foreground truncate">{bizInfo.location}</div>
                             </div>
                         </div>
                     </div>
@@ -228,7 +185,23 @@ export default function BusinessLayout({
                 {/* TOP BAR */}
                 <header className="h-16 border-b border-border bg-card px-4 sm:px-8 flex items-center justify-between gap-4 sticky top-0 z-30">
                     {/* Search Input */}
-                    <div className="flex items-center gap-3 flex-1 max-w-xl">
+                    <form
+                        onSubmit={(e) => {
+                            e.preventDefault()
+                            if (searchQuery.trim()) {
+                                router.push(`/business/discover?q=${encodeURIComponent(searchQuery.trim())}`)
+                            }
+                        }}
+                        className="flex items-center gap-3 flex-1 max-w-xl"
+                    >
+                        <button
+                            type="button"
+                            onClick={() => setMobileMenuOpen(true)}
+                            aria-label="Open navigation menu"
+                            className="md:hidden size-9 border border-border bg-background flex items-center justify-center text-foreground hover:bg-muted cursor-pointer shrink-0"
+                        >
+                            <Menu className="size-4" />
+                        </button>
                         <div className="relative flex items-center w-full">
                             <Search className="absolute left-3.5 size-4 text-muted-foreground" />
                             <input
@@ -254,32 +227,24 @@ export default function BusinessLayout({
                                 <option value="Panjim & Tiswadi">Panjim &amp; Tiswadi</option>
                             </select>
                         </div>
-                    </div>
+                    </form>
 
                     {/* Right Action Buttons */}
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-2 sm:gap-3">
                         <button
                             type="button"
                             onClick={() => setIsCollabModalOpen(true)}
-                            className="bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold px-4 py-2 flex items-center gap-1.5 cursor-pointer transition-colors"
+                            className="bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold px-3 sm:px-4 py-2 flex items-center gap-1.5 cursor-pointer transition-colors"
                         >
                             <Plus className="size-3.5" />
                             <span>New Request</span>
                         </button>
 
-                        <div className="relative">
-                            <button
-                                type="button"
-                                aria-label="Notifications"
-                                className="size-9 border border-border flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-muted cursor-pointer"
-                            >
-                                <Bell className="size-4" />
-                            </button>
-                            <span className="absolute top-1.5 right-1.5 size-2 bg-primary" />
-                        </div>
+                        <AnimatedThemeToggler className="size-9 border border-border bg-background flex items-center justify-center text-foreground hover:bg-muted cursor-pointer transition-colors" />
+                        <NotificationsBell />
 
                         <div className="size-9 bg-secondary border border-border text-secondary-foreground flex items-center justify-center font-bold text-xs">
-                            CP
+                            {bizInfo.initials}
                         </div>
                     </div>
                 </header>
@@ -287,148 +252,55 @@ export default function BusinessLayout({
                     {children}
                 </div>
             </div>
-            {isCollabModalOpen && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4">
-                    <div className="relative w-full max-w-xl border border-border bg-card p-6 sm:p-8 shadow-2xl space-y-6 max-h-[90vh] overflow-y-auto">
-                        <button
-                            type="button"
-                            onClick={() => setIsCollabModalOpen(false)}
-                            aria-label="Close modal"
-                            className="absolute top-5 right-5 size-8 bg-muted flex items-center justify-center text-muted-foreground hover:text-foreground cursor-pointer"
-                        >
-                            <X className="size-4" />
-                        </button>
 
-                        <div className="space-y-1.5 border-b border-border pb-4">
-                            <div className="inline-flex items-center gap-1.5 bg-primary/10 border border-primary/20 px-2.5 py-0.5 text-[11px] font-bold text-primary dark:text-primary/80 uppercase">
-                                <ShieldCheck className="size-3.5 text-primary" />
-                                <span>Verified Collaboration</span>
-                            </div>
-                            <h2 className="text-xl font-extrabold text-foreground tracking-tight">
-                                Send Collaboration Request
-                            </h2>
-                            <p className="text-xs text-muted-foreground">
-                                Propose deliverables, campaign terms, and compensation directly to the creator.
-                            </p>
-                        </div>
-
-                        {requestSuccess ? (
-                            <div className="p-8 text-center space-y-3">
-                                <ShieldCheck className="size-10 text-primary mx-auto" />
-                                <h3 className="text-base font-bold text-foreground">
-                                    Request Sent
-                                </h3>
-                                <p className="text-xs text-muted-foreground">
-                                    ₹{calculatedTotal.toLocaleString()} offer submitted pending creator response.
-                                </p>
-                            </div>
-                        ) : (
-                            <form onSubmit={handleSendRequest} className="space-y-4">
-                                {requestError && (
-                                    <div className="p-3 border border-destructive/20 bg-destructive/5 text-destructive text-xs font-semibold rounded-sm">
-                                        {requestError}
-                                    </div>
-                                )}
-
-                                <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-foreground">
-                                        Select Creator
-                                    </label>
-                                    <select
-                                        value={selectedCreatorId}
-                                        onChange={(e) => setSelectedCreatorId(Number(e.target.value))}
-                                        className="w-full border border-border bg-background px-3 py-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer"
-                                    >
-                                        {availableCreators.map((c) => (
-                                            <option key={c.id} value={c.id}>
-                                                {c.name}
-                                            </option>
-                                        ))}
-                                    </select>
-                                </div>
-
-                                <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-foreground">
-                                        Campaign Title &amp; Objectives
-                                    </label>
-                                    <input
-                                        type="text"
-                                        required
-                                        value={campaignBrief}
-                                        onChange={(e) => setCampaignBrief(e.target.value)}
-                                        className="w-full border border-border bg-background px-3 py-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                                    />
-                                </div>
-
-                                <div className="space-y-2">
-                                    <label className="text-xs font-bold text-foreground">
-                                        Deliverables
-                                    </label>
-                                    <div className="space-y-2">
-                                        {[
-                                            { id: 'reel', label: '1 Dedicated Instagram Reel (30–60s)', cost: 'Included (Base ₹14,000)' },
-                                            { id: 'carousel', label: 'Photo Carousel (6–10 slides)', cost: '+₹6,000' },
-                                            { id: 'stories', label: 'Story Sequence (3–5x frames)', cost: '+₹4,500' },
-                                            { id: 'license', label: 'Full Commercial License (6 Mos)', cost: 'Included' },
-                                        ].map((deliv) => {
-                                            const isChecked = selectedAddons.includes(deliv.id)
-                                            return (
-                                                <div
-                                                    key={deliv.id}
-                                                    onClick={() => toggleAddon(deliv.id)}
-                                                    className={`border p-3 flex items-center justify-between text-xs cursor-pointer transition-colors ${isChecked
-                                                        ? 'border-primary bg-primary/10'
-                                                        : 'border-border bg-background hover:bg-muted'
-                                                        }`}
-                                                >
-                                                    <div className="flex items-center gap-2.5">
-                                                        <div
-                                                            className={`size-4 border flex items-center justify-center ${isChecked
-                                                                ? 'bg-primary border-primary text-primary-foreground'
-                                                                : 'border-border'
-                                                            }`}
-                                                        >
-                                                            {isChecked && <ShieldCheck className="size-3 stroke-[3]" />}
-                                                        </div>
-                                                        <span className="font-semibold text-foreground">{deliv.label}</span>
-                                                    </div>
-                                                    <span className="text-[11px] font-bold text-muted-foreground">{deliv.cost}</span>
-                                                </div>
-                                            )
-                                        })}
-                                    </div>
-                                </div>
-
-                                <div className="bg-muted p-4 border border-border space-y-2">
-                                    <div className="flex items-center justify-between text-xs font-semibold">
-                                        <span className="text-muted-foreground">Base Dedicated Reel:</span>
-                                        <span className="text-foreground">₹{baseRate.toLocaleString()}</span>
-                                    </div>
-                                    {selectedAddons.filter((a) => a !== 'reel').map((addon) => (
-                                        <div key={addon} className="flex items-center justify-between text-xs font-medium text-muted-foreground">
-                                            <span>+ {addon === 'carousel' ? 'Photo Carousel' : 'Story Sequence'}:</span>
-                                            <span>₹{addonPrices[addon].toLocaleString()}</span>
-                                        </div>
-                                    ))}
-                                    <div className="flex items-center justify-between pt-2 border-t border-border text-sm font-bold">
-                                        <span className="text-foreground">Total Campaign Budget:</span>
-                                        <span className="text-primary">₹{calculatedTotal.toLocaleString()}</span>
-                                    </div>
-                                </div>
-
+            {mobileMenuOpen && (
+                <div className="md:hidden fixed inset-0 z-40">
+                    <div
+                        className="fixed inset-0 bg-black/50"
+                        onClick={() => setMobileMenuOpen(false)}
+                    />
+                    <aside className="fixed left-0 top-0 h-full w-64 bg-card border-r border-border flex flex-col justify-between p-4 z-50">
+                        <div className="space-y-4">
+                            <div className="flex items-center justify-between border-b border-border pb-3">
+                                <span className="text-sm font-extrabold text-foreground">GoaConnect</span>
                                 <button
-                                    type="submit"
-                                    disabled={requestSubmitting}
-                                    className="w-full bg-primary hover:bg-primary/90 text-primary-foreground font-semibold h-11 text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors disabled:opacity-50"
+                                    type="button"
+                                    onClick={() => setMobileMenuOpen(false)}
+                                    className="size-8 border border-border flex items-center justify-center"
                                 >
-                                    <ShieldCheck className="size-4" />
-                                    <span>{requestSubmitting ? 'Submitting Request...' : 'Submit Collaboration Request'}</span>
+                                    <X className="size-4" />
                                 </button>
-                            </form>
-                        )}
-                    </div>
+                            </div>
+                            <nav className="space-y-1">
+                                {navItems.map((item) => {
+                                    const Icon = item.icon
+                                    const isActive = pathname === item.href
+                                    return (
+                                        <Link
+                                            key={item.href}
+                                            href={item.href}
+                                            onClick={() => setMobileMenuOpen(false)}
+                                            className={`flex items-center gap-3 px-3 py-2.5 text-xs font-semibold ${
+                                                isActive
+                                                    ? 'bg-primary text-primary-foreground'
+                                                    : 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                                            }`}
+                                        >
+                                            <Icon className="size-4" />
+                                            <span>{item.label}</span>
+                                        </Link>
+                                    )
+                                })}
+                            </nav>
+                        </div>
+                    </aside>
                 </div>
             )}
+            <BookingBriefDialog
+                open={isCollabModalOpen}
+                onClose={() => setIsCollabModalOpen(false)}
+                creatorsList={availableCreators}
+            />
         </div>
     )
 }

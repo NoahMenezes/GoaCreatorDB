@@ -1,60 +1,34 @@
 import { test, expect } from '@playwright/test'
-import { query } from '@/lib/db'
+import { createIsolatedPair, loginViaUi } from './helpers'
 
-test.describe('Flow A: Business Registration / Login & Collaboration Request', () => {
-  test.beforeEach(async () => {
-    // Clear any existing pending requests for Café Palmeira to guarantee clean slate for creating a new request
-    await query(`
-      DELETE FROM collaboration_requests
-      WHERE business_id = (
-        SELECT business_id FROM businesses WHERE user_id = (
-          SELECT user_id FROM users WHERE email = 'palmeira@goaconnect.in'
-        )
-      )
-      AND status = 'pending'
-    `)
-  })
+test.describe('Flow 01: Business Booking Brief Request', () => {
+  test('business discovers creators, opens Booking Brief dialog, accepts guidelines, and submits request', async ({
+    page,
+  }) => {
+    const pair = await createIsolatedPair('flow01')
 
-  test('business logs in, discovers creators, and sends a collaboration request', async ({ page }) => {
-    // 1. Business logs in
-    await page.goto('/login')
-    await expect(page.locator('h1')).toContainText('Welcome back to GoaConnect')
+    await loginViaUi(page, pair.bizEmail, 'password123', /\/business\/dashboard/)
+    await expect(page.locator('h1')).toContainText('Welcome back')
 
-    await page.fill('input[type="email"]', 'palmeira@goaconnect.in')
-    await page.fill('input[type="password"]', 'business123')
-    await page.click('button:has-text("Sign In to GoaConnect")')
-
-    // Verify redirected to business dashboard
-    await expect(page).toHaveURL(/\/business\/dashboard/, { timeout: 15000 })
-    await expect(page.locator('h1')).toContainText('Welcome back, Café Palmeira')
-
-    // 2. Discover creators
-    await page.goto('/business/discover')
+    await page.goto(`/business/discover?q=${encodeURIComponent(pair.creatorName)}`)
     await expect(page.locator('h1')).toContainText('Discover Goan Creators')
     await expect(page.locator('div[data-creator-card]').first()).toBeVisible({ timeout: 15000 })
+    await expect(page.locator(`text=${pair.creatorName}`).first()).toBeVisible({ timeout: 10000 })
 
-    // 3. Open New Request modal
-    await page.click('button:has-text("New Request")')
-    await expect(page.locator('h2:has-text("Send Collaboration Request")')).toBeVisible()
+    await page.locator('button:has-text("Book Brief")').first().click()
+    await expect(page.locator('h2:has-text("Booking Brief")')).toBeVisible()
 
-    // Select Rahul Naik if available in options, or select the first option
-    const creatorSelect = page.locator('select').filter({ hasText: /Rahul|Creator/i }).first()
-    if (await creatorSelect.isVisible().catch(() => false)) {
-      const options = await creatorSelect.locator('option').allTextContents()
-      const rahulOption = options.find((opt) => opt.includes('Rahul'))
-      if (rahulOption) {
-        await creatorSelect.selectOption({ label: rahulOption })
-      }
-    }
+    // Add a second deliverable row and fill its description
+    await page.click('button:has-text("Add Deliverable")')
+    const descInputs = page.locator('[role="dialog"] input[placeholder*="Describe exact post"]')
+    await expect(descInputs).toHaveCount(2)
+    await descInputs.nth(1).fill('Instagram Story with location tag')
 
-    // Fill campaign brief
-    const briefInput = page.locator('input[required]').first()
-    await briefInput.fill('E2E Goa Creator Showcase Campaign')
+    await page.check('#booking-accept-guidelines')
+    await page.click('button:has-text("Send Booking Brief")')
 
-    // Submit request
-    await page.click('button:has-text("Submit Collaboration Request"), button:has-text("Lock Deal & Submit Request")')
-
-    // Verify request submitted successfully
-    await expect(page.locator('h3:has-text("Request Sent")')).toBeVisible({ timeout: 10000 })
+    await expect(page.locator('h3:has-text("Booking Brief Submitted")')).toBeVisible({
+      timeout: 10000,
+    })
   })
 })

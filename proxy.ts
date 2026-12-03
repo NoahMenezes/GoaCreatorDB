@@ -22,7 +22,9 @@ export async function proxy(request: NextRequest) {
         `SELECT u.role
          FROM sessions s
          JOIN users u ON s.user_id = u.user_id
-         WHERE s.token = $1 AND s.expires_at > now()`,
+         WHERE s.token = $1
+           AND s.expires_at > now()
+           AND NOT fn_is_user_restricted(u.user_id)`,
         [token]
       )
       const user = res.rows[0]
@@ -75,7 +77,9 @@ export async function proxy(request: NextRequest) {
         `SELECT u.role
          FROM sessions s
          JOIN users u ON s.user_id = u.user_id
-         WHERE s.token = $1 AND s.expires_at > now()`,
+         WHERE s.token = $1
+           AND s.expires_at > now()
+           AND NOT fn_is_user_restricted(u.user_id)`,
         [token]
       )
       const user = res.rows[0]

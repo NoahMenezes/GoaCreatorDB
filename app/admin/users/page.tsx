@@ -1,8 +1,11 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
+import Link from 'next/link'
 import {
     AlertCircle,
+    AlertTriangle,
+    Ban,
     CheckCircle2,
     Loader2,
     Search,
@@ -11,6 +14,7 @@ import {
     Users,
     X,
 } from 'lucide-react'
+import { formatIstDateTime } from '@/lib/campaign-ui'
 
 interface AdminUser {
     user_id: number
@@ -24,6 +28,14 @@ interface AdminUser {
     taluka?: string
     district?: string
     handle?: string
+    guilty_count?: number
+    warning_count?: number
+    is_restricted?: boolean
+    active_restriction_type?: 'temporary_block' | 'suspension' | null
+    restriction_ends_at?: string | null
+    unpaid_penalty_count?: number
+    unpaid_penalty_total?: number
+    needs_sanction_review?: boolean
 }
 
 interface Pagination {
@@ -282,25 +294,29 @@ export default function UsersPage() {
                         <table className="w-full text-left text-xs border-collapse">
                             <thead>
                                 <tr className="border-b border-border text-muted-foreground">
-                                    <th className="py-2.5 px-4 font-semibold">Name / Email</th>
-                                    <th className="py-2.5 px-4 font-semibold">Role</th>
-                                    <th className="py-2.5 px-4 font-semibold">Location</th>
-                                    <th className="py-2.5 px-4 font-semibold">Joined</th>
-                                    <th className="py-2.5 px-4 font-semibold">Status</th>
-                                    <th className="py-2.5 px-4 font-semibold text-right">Actions</th>
+                                    <th className="py-2.5 px-3 font-semibold">Name / Email</th>
+                                    <th className="py-2.5 px-3 font-semibold">Role</th>
+                                    <th className="py-2.5 px-3 font-semibold">Location</th>
+                                    <th className="py-2.5 px-3 font-semibold">Joined</th>
+                                    <th className="py-2.5 px-3 font-semibold">Status</th>
+                                    <th className="py-2.5 px-3 font-semibold">Guilty</th>
+                                    <th className="py-2.5 px-3 font-semibold">Restriction</th>
+                                    <th className="py-2.5 px-3 font-semibold text-right">Actions</th>
                                 </tr>
                             </thead>
                             <tbody className="divide-y divide-border">
                                 {users.map((u) => (
                                     <tr key={u.user_id} className="hover:bg-muted/30">
-                                        <td className="py-3 px-4">
+                                        <td className="py-3 px-3">
                                             <div className="font-semibold text-foreground">
                                                 {displayName(u)}
                                             </div>
                                             <div className="text-[11px] text-muted-foreground">
                                                 {u.email}
                                                 {u.handle && (
-                                                    <span className="ml-1.5 text-primary">@{u.handle}</span>
+                                                    <span className="ml-1.5 text-primary">
+                                                        @{u.handle.replace(/^@/, '')}
+                                                    </span>
                                                 )}
                                             </div>
                                         </td>
@@ -330,8 +346,57 @@ export default function UsersPage() {
                                                 </span>
                                             )}
                                         </td>
+                                        <td className="py-3 px-4 whitespace-nowrap">
+                                            <div className="font-mono font-bold text-foreground">
+                                                {u.guilty_count ?? 0}
+                                            </div>
+                                            {(u.warning_count ?? 0) > 0 && (
+                                                <div className="text-[10px] text-muted-foreground">
+                                                    {u.warning_count}/3 warn
+                                                </div>
+                                            )}
+                                            {u.needs_sanction_review && (
+                                                <Link
+                                                    href="/admin/sanctions"
+                                                    className="inline-flex items-center gap-1 mt-0.5 px-1.5 py-0.5 text-[10px] font-bold uppercase border border-warning bg-warning/10 text-warning"
+                                                >
+                                                    <AlertTriangle className="size-2.5" /> FLAGGED
+                                                </Link>
+                                            )}
+                                        </td>
+                                        <td className="py-3 px-4 whitespace-nowrap">
+                                            {u.is_restricted ? (
+                                                <div className="space-y-0.5">
+                                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase border border-destructive bg-destructive/10 text-destructive">
+                                                        <Ban className="size-3" />
+                                                        {u.active_restriction_type === 'suspension'
+                                                            ? 'SUSPENDED'
+                                                            : 'BLOCKED'}
+                                                    </span>
+                                                    {u.restriction_ends_at && (
+                                                        <div className="text-[10px] font-mono text-muted-foreground">
+                                                            {formatIstDateTime(u.restriction_ends_at)}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            ) : (u.unpaid_penalty_count ?? 0) > 0 ? (
+                                                <span className="inline-block px-2 py-0.5 text-[10px] font-bold uppercase border border-warning/40 bg-warning/10 text-warning">
+                                                    PENALTY ₹{(u.unpaid_penalty_total ?? 0).toLocaleString('en-IN')}
+                                                </span>
+                                            ) : (
+                                                <span className="text-[11px] text-muted-foreground">Clear</span>
+                                            )}
+                                        </td>
                                         <td className="py-3 px-4 text-right">
                                             <div className="flex items-center justify-end gap-2">
+                                                {u.role !== 'admin' && (
+                                                    <Link
+                                                        href="/admin/sanctions"
+                                                        className="border border-border bg-background text-foreground text-xs font-semibold px-2.5 py-1.5 hover:bg-muted transition-colors"
+                                                    >
+                                                        Sanctions
+                                                    </Link>
+                                                )}
                                                 {u.role !== 'admin' && (
                                                     <button
                                                         type="button"

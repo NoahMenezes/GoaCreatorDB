@@ -8,23 +8,27 @@ export interface AuthContext {
   businessId?: number
 }
 
+export function extractTokenFromRequest(reqOrToken?: Request | string): string | undefined {
+  if (typeof reqOrToken === 'string') {
+    return reqOrToken
+  }
+  if (reqOrToken instanceof Request) {
+    const authHeader = reqOrToken.headers.get('Authorization')
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      return authHeader.substring(7).trim()
+    }
+    const cookieHeader = reqOrToken.headers.get('Cookie') || reqOrToken.headers.get('cookie')
+    if (cookieHeader) {
+      const match = cookieHeader.match(/goa_session=([^;]+)/)
+      if (match) return match[1]
+    }
+  }
+  return undefined
+}
+
 export async function requireAuth(reqOrToken?: Request | string): Promise<AuthContext | Response> {
   try {
-    let token: string | undefined
-    if (typeof reqOrToken === 'string') {
-      token = reqOrToken
-    } else if (reqOrToken instanceof Request) {
-      const authHeader = reqOrToken.headers.get('Authorization')
-      if (authHeader && authHeader.startsWith('Bearer ')) {
-        token = authHeader.substring(7).trim()
-      } else {
-        const cookieHeader = reqOrToken.headers.get('Cookie') || reqOrToken.headers.get('cookie')
-        if (cookieHeader) {
-          const match = cookieHeader.match(/goa_session=([^;]+)/)
-          if (match) token = match[1]
-        }
-      }
-    }
+    const token = extractTokenFromRequest(reqOrToken)
 
     const sessionData = await getSession(token)
     if (!sessionData) {

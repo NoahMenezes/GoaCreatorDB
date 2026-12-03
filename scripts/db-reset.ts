@@ -26,6 +26,21 @@ export async function resetDatabase() {
 
   console.log('Running migrations from clean slate...')
   await runMigrations()
+
+  const tzClient = new Client({ connectionString: dbUrl })
+  await tzClient.connect()
+  try {
+    const dbRes = await tzClient.query<{ name: string }>('SELECT current_database() AS name')
+    const dbName = dbRes.rows[0].name
+    if (dbName) {
+      await tzClient.query(`ALTER DATABASE "${dbName.replace(/"/g, '""')}" SET timezone TO 'Asia/Kolkata';`)
+    }
+  } catch {
+    // Managed environments may restrict ALTER DATABASE
+  } finally {
+    await tzClient.end()
+  }
+
   console.log('Database reset complete.')
 }
 

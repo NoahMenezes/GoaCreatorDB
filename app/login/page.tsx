@@ -40,6 +40,11 @@ function LoginContent() {
     const [rememberMe, setRememberMe] = useState(true)
     const [loading, setLoading] = useState(false)
     const [error, setError] = useState<string | null>(null)
+    const [restrictionInfo, setRestrictionInfo] = useState<{
+        restriction_type: 'temporary_block' | 'suspension'
+        reason: string
+        ends_at: string | null
+    } | null>(null)
     const [successBanner, setSuccessBanner] = useState<string | null>(
         resetSuccess
             ? 'Password has been reset successfully! Please sign in with your new password.'
@@ -72,6 +77,7 @@ function LoginContent() {
         if (e) e.preventDefault()
         setLoading(true)
         setError(null)
+        setRestrictionInfo(null)
 
         const loginEmail = (directEmail || email).trim()
         const loginPassword = directPass || password
@@ -85,6 +91,13 @@ function LoginContent() {
 
             const data = await res.json()
             if (!res.ok || !data.success) {
+                if (res.status === 403 && data.data?.restriction_type) {
+                    setRestrictionInfo({
+                        restriction_type: data.data.restriction_type,
+                        reason: data.data.reason || 'Policy violation',
+                        ends_at: data.data.ends_at ?? null,
+                    })
+                }
                 throw new Error(data.error || 'Invalid email or password.')
             }
 
@@ -175,7 +188,40 @@ function LoginContent() {
                                 </div>
                             )}
 
-                            {error && (
+                            {restrictionInfo ? (
+                                <div className="border border-destructive bg-destructive/10 p-4 space-y-2 text-xs">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="inline-flex items-center gap-1.5 font-bold uppercase tracking-wider text-destructive">
+                                            <ShieldCheck className="size-4 shrink-0" />
+                                            {restrictionInfo.restriction_type === 'temporary_block'
+                                                ? 'Account Temporarily Blocked'
+                                                : 'Account Suspended'}
+                                        </span>
+                                        <Link
+                                            href="/guidelines"
+                                            className="text-[11px] font-bold text-foreground underline underline-offset-2 hover:text-primary"
+                                        >
+                                            Sanctions Policy
+                                        </Link>
+                                    </div>
+                                    <p className="text-foreground font-semibold">
+                                        Reason: {restrictionInfo.reason}
+                                    </p>
+                                    <p className="text-muted-foreground">
+                                        {restrictionInfo.restriction_type === 'temporary_block' && restrictionInfo.ends_at
+                                            ? `Restriction ends: ${new Intl.DateTimeFormat('en-IN', {
+                                                  timeZone: 'Asia/Kolkata',
+                                                  day: '2-digit',
+                                                  month: 'short',
+                                                  year: 'numeric',
+                                                  hour: '2-digit',
+                                                  minute: '2-digit',
+                                                  hour12: false,
+                                              }).format(new Date(restrictionInfo.ends_at))} IST`
+                                            : 'Duration: No end date (Indefinite suspension)'}
+                                    </p>
+                                </div>
+                            ) : error && (
                                 <div className="rounded-sm bg-destructive/5 border border-destructive/20 p-3 text-xs text-destructive">
                                     {error}
                                 </div>

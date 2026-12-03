@@ -1,8 +1,8 @@
 // ============================================================================
 // GoaConnect Database Schema - Eraser Diagram-as-Code
 // File: docs/er-diagram.eraser
-// Description: Complete Entity-Relationship Diagram representing the 11 ERD
-//              business tables and 3 supporting system tables.
+// Description: Complete Entity-Relationship Diagram representing the 17 core
+//              ERD business tables and 3 supporting system tables.
 // ============================================================================
 
 // ----------------------------------------------------------------------------
@@ -15,6 +15,7 @@ users [icon: user, color: blue] {
   password_hash text
   role text
   is_verified boolean
+  terms_accepted_at timestamptz
   created_at timestamptz
   updated_at timestamptz
 }
@@ -96,6 +97,86 @@ collaboration_requests [icon: handshake, color: amber] {
   deadline date
 }
 
+agreements [icon: file-check, color: indigo] {
+  agreement_id int pk
+  request_id int fk
+  version int
+  proposed_by int fk
+  collab_type text
+  offered_amount int
+  terms_text text
+  guidelines_version text
+  status text
+  change_note text
+  business_signed_at timestamptz
+  creator_signed_at timestamptz
+  content_hash char(64)
+  created_at timestamptz
+}
+
+agreement_items [icon: list-checks, color: indigo] {
+  item_id int pk
+  agreement_id int fk
+  item_type text
+  platform text
+  description text
+  sort_order int
+}
+
+deliverable_submissions [icon: link, color: teal] {
+  submission_id int pk
+  request_id int fk
+  item_id int fk
+  post_url text
+  submitted_at timestamptz
+  status text
+  reviewed_at timestamptz
+  reviewer_note text
+}
+
+campaign_events [icon: activity, color: slate] {
+  event_id int pk
+  request_id int fk
+  event_type text
+  actor_user_id int fk
+  occurred_at timestamptz
+  details jsonb
+}
+
+disputes [icon: alert-triangle, color: red] {
+  dispute_id int pk
+  request_id int fk
+  raised_by int fk
+  respondent_id int fk
+  reason text
+  evidence_urls text[]
+  respondent_statement text
+  respondent_responded_at timestamptz
+  status text
+  outcome text
+  faulty_user_id int fk
+  admin_notes text
+  resolved_by int fk
+  raised_at timestamptz
+  resolved_at timestamptz
+}
+
+sanctions [icon: shield-alert, color: rose] {
+  sanction_id int pk
+  user_id int fk
+  dispute_id int fk
+  sanction_type text
+  reason text
+  starts_at timestamptz
+  ends_at timestamptz
+  penalty_amount int
+  penalty_status text
+  imposed_by int fk
+  lifted_at timestamptz
+  lifted_by int fk
+  created_at timestamptz
+}
+
 reviews [icon: star, color: yellow] {
   review_id int pk
   request_id int fk
@@ -169,6 +250,26 @@ users.user_id < creator_metrics.verified_by
 businesses.business_id < collaboration_requests.business_id
 creators.creator_id < collaboration_requests.creator_id
 
+// Managed Campaign Agreements, Items, Submissions & Timeline Events
+collaboration_requests.request_id < agreements.request_id
+users.user_id < agreements.proposed_by
+agreements.agreement_id < agreement_items.agreement_id
+collaboration_requests.request_id < deliverable_submissions.request_id
+agreement_items.item_id < deliverable_submissions.item_id
+collaboration_requests.request_id < campaign_events.request_id
+users.user_id < campaign_events.actor_user_id
+
+// Disputes & Repeat-Offender Sanctions
+collaboration_requests.request_id < disputes.request_id
+users.user_id < disputes.raised_by
+users.user_id < disputes.respondent_id
+users.user_id < disputes.faulty_user_id
+users.user_id < disputes.resolved_by
+users.user_id < sanctions.user_id
+disputes.dispute_id < sanctions.dispute_id
+users.user_id < sanctions.imposed_by
+users.user_id < sanctions.lifted_by
+
 // Bilateral Reviews
 collaboration_requests.request_id < reviews.request_id
 users.user_id < reviews.reviewer_id
@@ -182,4 +283,3 @@ creators.creator_id < shortlists.creator_id
 users.user_id < sessions.user_id
 users.user_id < password_reset_tokens.user_id
 users.user_id < audit_log.changed_by
-

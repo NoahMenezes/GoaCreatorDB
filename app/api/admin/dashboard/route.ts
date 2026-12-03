@@ -19,6 +19,10 @@ export async function GET(request: Request) {
           k.total_completed_deal_volume,
           k.platform_avg_rating,
           k.total_audit_entries,
+          k.disputed_collaborations,
+          k.open_disputes,
+          k.restricted_users,
+          k.users_needing_sanction_review,
           (SELECT COUNT(*)::INT FROM collaboration_requests) AS total_requests,
           (
             (SELECT COUNT(*)::INT FROM users WHERE is_verified = false AND role IN ('creator', 'business')) +
@@ -53,6 +57,10 @@ export async function GET(request: Request) {
           total_completed_deal_volume: Number(kpiRow.total_completed_deal_volume) || 0,
           platform_avg_rating: Number(kpiRow.platform_avg_rating) || 0,
           total_audit_entries: Number(kpiRow.total_audit_entries) || 0,
+          disputed_collaborations: Number(kpiRow.disputed_collaborations) || 0,
+          open_disputes: Number(kpiRow.open_disputes) || 0,
+          restricted_users: Number(kpiRow.restricted_users) || 0,
+          users_needing_sanction_review: Number(kpiRow.users_needing_sanction_review) || 0,
         },
         category_distribution: catRes.rows,
         request_velocity: velocityRes.rows,

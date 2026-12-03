@@ -17,13 +17,13 @@ DECLARE
   v_log_update audit_log;
 BEGIN
   -- Create an actor user
-  INSERT INTO users (email, password_hash, role) VALUES ('actor_admin@test.com', 'h', 'admin') RETURNING user_id INTO v_actor_id;
+  INSERT INTO users (email, password_hash, role, terms_accepted_at) VALUES ('actor_admin@test.com', 'h', 'admin', now()) RETURNING user_id INTO v_actor_id;
 
   -- Set app.user_id session setting
   PERFORM set_config('app.user_id', v_actor_id::TEXT, true);
 
   -- 1. Insert a user and verify audit_log
-  INSERT INTO users (email, password_hash, role) VALUES ('audited_target@test.com', 'h', 'creator') RETURNING user_id INTO v_test_uid;
+  INSERT INTO users (email, password_hash, role, terms_accepted_at) VALUES ('audited_target@test.com', 'h', 'creator', now()) RETURNING user_id INTO v_test_uid;
 
   SELECT * INTO v_log_insert
   FROM audit_log
@@ -51,9 +51,6 @@ BEGIN
     INSERT INTO test_results (test_name, status, message)
     VALUES ('fn_audit_trigger: UPDATE logging old_data and new_data', 'FAIL', 'Failed to log UPDATE correctly');
   END IF;
-
-  -- Cleanup
-  DELETE FROM users WHERE email LIKE '%@test.com';
 END $test$;
 
 SELECT status, test_name, message FROM test_results ORDER BY id;

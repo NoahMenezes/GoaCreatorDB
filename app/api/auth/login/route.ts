@@ -42,7 +42,11 @@ export async function POST(request: Request) {
   } catch (err: unknown) {
     if (err instanceof AuthError) {
       return NextResponse.json(
-        { success: false, error: err.message },
+        {
+          success: false,
+          error: err.message,
+          ...(err.details ? { data: err.details } : {}),
+        },
         { status: err.status }
       )
     }

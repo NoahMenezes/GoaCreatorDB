@@ -1,6 +1,7 @@
 export const dynamic = 'force-dynamic'
 import { NextResponse } from 'next/server'
 import { query, withTransaction } from '@/lib/db'
+import { jsonDbError } from '@/lib/campaign-api'
 import { requireAdmin } from '@/lib/api-auth'
 
 export async function GET(request: Request) {
@@ -23,6 +24,7 @@ export async function GET(request: Request) {
         u.email,
         u.role,
         u.is_verified,
+        u.terms_accepted_at,
         u.created_at,
         u.updated_at,
         c.creator_id,
@@ -33,8 +35,18 @@ export async function GET(request: Request) {
         l.taluka,
         l.district,
         COALESCE(sa.handle, '') AS handle,
+        COALESCE(vs.guilty_count, 0) AS guilty_count,
+        COALESCE(vs.warning_count, 0) AS warning_count,
+        COALESCE(vs.cancelled_after_signing_count, 0) AS cancelled_after_signing_count,
+        COALESCE(vs.is_restricted, false) AS is_restricted,
+        vs.active_restriction_type,
+        vs.restriction_ends_at,
+        COALESCE(vs.unpaid_penalty_count, 0) AS unpaid_penalty_count,
+        COALESCE(vs.unpaid_penalty_total, 0) AS unpaid_penalty_total,
+        COALESCE(vs.needs_sanction_review, false) AS needs_sanction_review,
         COUNT(*) OVER() AS total_count
       FROM users u
+      LEFT JOIN v_user_standing vs ON u.user_id = vs.user_id
       LEFT JOIN creators c ON u.user_id = c.user_id
       LEFT JOIN businesses b ON u.user_id = b.user_id
       LEFT JOIN locations l ON COALESCE(c.location_id, b.location_id) = l.location_id
@@ -210,8 +222,34 @@ export async function DELETE(request: Request) {
       }
     }
 
+    // Safeguard 3: Retention check — users with campaign requests or sanctions cannot be deleted (409)
+    const [reqCountRes, sancCountRes] = await Promise.all([
+      query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count
+         FROM collaboration_requests cr
+         LEFT JOIN businesses b ON cr.business_id = b.business_id
+         LEFT JOIN creators c ON cr.creator_id = c.creator_id
+         WHERE b.user_id = $1 OR c.user_id = $1`,
+        [targetId]
+      ),
+      query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count
+         FROM sanctions
+         WHERE user_id = $1 OR imposed_by = $1 OR lifted_by = $1`,
+        [targetId]
+      ),
+    ])
+
+    if ((reqCountRes.rows[0]?.count || 0) > 0 || (sancCountRes.rows[0]?.count || 0) > 0) {
+      return NextResponse.json(
+        { success: false, error: 'has campaign history, use a block instead' },
+        { status: 409 }
+      )
+    }
+
     await withTransaction(adminUserId, async (client) => {
-      // Cascades per ERD
+      await client.query('DELETE FROM sessions WHERE user_id = $1', [targetId])
+      await client.query('DELETE FROM password_reset_tokens WHERE user_id = $1', [targetId])
       await client.query('DELETE FROM users WHERE user_id = $1', [targetId])
     })
 
@@ -220,11 +258,7 @@ export async function DELETE(request: Request) {
       message: 'User deleted successfully',
     })
   } catch (err) {
-    console.error('Failed to delete user:', err)
-    return NextResponse.json(
-      { success: false, error: 'Failed to delete user' },
-      { status: 500 }
-    )
+    return jsonDbError(err, { operation: 'delete_user', fallbackMessage: 'Failed to delete user' })
   }
 }
 

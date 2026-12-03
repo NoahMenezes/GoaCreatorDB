@@ -1,10 +1,13 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import Link from 'next/link'
 import {
     AlertCircle,
     Building2,
     CheckCircle2,
+    FileSearch,
+    Gavel,
     Handshake,
     Loader2,
     ShieldAlert,
@@ -23,6 +26,11 @@ interface AdminKpis {
     verified_users: number
     total_completed_deal_volume: number
     platform_avg_rating: number
+    total_audit_entries: number
+    disputed_collaborations: number
+    open_disputes: number
+    restricted_users: number
+    users_needing_sanction_review: number
 }
 
 interface CategoryRow {
@@ -32,7 +40,8 @@ interface CategoryRow {
 
 interface VelocityRow {
     month: string
-    request_count: number
+    request_count?: number
+    total_requests?: number
 }
 
 interface TopCreatorRow {
@@ -106,17 +115,20 @@ export default function AdminOverviewPage() {
     const topCreators = data?.top_creators ?? []
     const topBusinesses = data?.top_businesses ?? []
 
-    // Compute chart values
-    const maxVel = Math.max(...velocity.map((v) => Number(v.request_count || 0)), 1)
+    // Compute chart values (v_monthly_request_velocity returns total_requests DESC)
+    const velPoints = [...velocity]
+        .slice(0, 6)
+        .sort((a, b) => a.month.localeCompare(b.month))
+    const getVelCount = (v: VelocityRow) => Number(v.total_requests ?? v.request_count ?? 0)
+    const maxVel = Math.max(...velPoints.map(getVelCount), 1)
     const maxCat = Math.max(...categories.map((c) => Number(c.creator_count || 0)), 1)
 
     // SVG line chart for velocity (simple polyline)
     const chartW = 560
     const chartH = 160
-    const velPoints = velocity.slice(-6)
     const svgPoints = velPoints.map((v, i) => {
         const x = velPoints.length <= 1 ? chartW / 2 : (i / (velPoints.length - 1)) * chartW
-        const y = chartH - ((Number(v.request_count) / maxVel) * (chartH - 20) + 10)
+        const y = chartH - ((getVelCount(v) / maxVel) * (chartH - 20) + 10)
         return `${x},${y}`
     })
     const polylineStr = svgPoints.join(' ')
@@ -144,53 +156,87 @@ export default function AdminOverviewPage() {
             </div>
 
             {/* KPI Cards */}
-            <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+            <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 {[
                     {
                         title: 'Total Creators',
                         value: kpis?.total_creators ?? 0,
                         icon: Users,
                         sub: `${kpis?.verified_users ?? 0} verified`,
+                        href: '/admin/users?role=creator',
                     },
                     {
                         title: 'Businesses',
                         value: kpis?.total_businesses ?? 0,
                         icon: Building2,
                         sub: 'Registered on platform',
+                        href: '/admin/users?role=business',
                     },
                     {
                         title: 'Total Requests',
                         value: kpis?.total_requests ?? 0,
                         icon: TrendingUp,
-                        sub: 'All-time collab requests',
+                        sub: `${kpis?.disputed_collaborations ?? 0} currently disputed`,
+                        href: '/admin/reports',
                     },
                     {
                         title: 'Completed Deals',
                         value: kpis?.completed_deals ?? 0,
                         icon: Handshake,
                         sub: `₹${Number(kpis?.total_completed_deal_volume ?? 0).toLocaleString()} volume`,
+                        href: '/admin/reports',
+                    },
+                    {
+                        title: 'Disputes Open',
+                        value: kpis?.open_disputes ?? 0,
+                        icon: Gavel,
+                        sub: 'Active campaign arbitration',
+                        highlight: true,
+                        href: '/admin/disputes',
+                    },
+                    {
+                        title: 'Users Flagged',
+                        value: kpis?.users_needing_sanction_review ?? 0,
+                        icon: ShieldAlert,
+                        sub: `${kpis?.restricted_users ?? 0} active restriction(s)`,
+                        highlight: true,
+                        href: '/admin/sanctions',
                     },
                     {
                         title: 'Pending Verifications',
                         value: kpis?.pending_verifications ?? 0,
-                        icon: ShieldAlert,
+                        icon: CheckCircle2,
                         sub: 'Accounts + metrics',
                         highlight: true,
+                        href: '/admin/verifications',
+                    },
+                    {
+                        title: 'Audit Entries',
+                        value: kpis?.total_audit_entries ?? 0,
+                        icon: FileSearch,
+                        sub: 'Disputes, sanctions & records',
+                        href: '/admin/audit-log',
                     },
                 ].map((card) => {
                     const Icon = card.icon
                     return (
-                        <div key={card.title} className="border border-border bg-card p-5">
+                        <Link
+                            key={card.title}
+                            href={card.href}
+                            className="border border-border bg-card p-5 hover:border-primary/50 transition-colors block"
+                        >
                             <div className="flex items-center justify-between">
                                 <div
                                     className={`size-8 flex items-center justify-center ${
-                                        card.highlight
+                                        card.highlight && card.value > 0
                                             ? 'bg-warning/10 border border-warning/20'
                                             : 'bg-primary/10 border border-primary/10'
                                     }`}
                                 >
                                     <Icon
-                                        className={`size-4 ${card.highlight ? 'text-warning' : 'text-primary'}`}
+                                        className={`size-4 ${
+                                            card.highlight && card.value > 0 ? 'text-warning' : 'text-primary'
+                                        }`}
                                     />
                                 </div>
                                 {card.highlight && card.value > 0 && (
@@ -206,7 +252,7 @@ export default function AdminOverviewPage() {
                                 {card.title}
                             </div>
                             <div className="text-[11px] text-muted-foreground mt-0.5">{card.sub}</div>
-                        </div>
+                        </Link>
                     )
                 })}
             </section>
@@ -277,12 +323,13 @@ export default function AdminOverviewPage() {
                                 )}
                                 {/* Points & labels */}
                                 {velPoints.map((v, i) => {
+                                    const velVal = getVelCount(v)
                                     const x =
                                         velPoints.length <= 1
                                             ? chartW / 2
                                             : (i / (velPoints.length - 1)) * chartW
                                     const y =
-                                        chartH - ((Number(v.request_count) / maxVel) * (chartH - 20) + 10)
+                                        chartH - ((velVal / maxVel) * (chartH - 20) + 10)
                                     return (
                                         <g key={i}>
                                             <circle cx={x} cy={y} r="4" fill="#0C4E40" />
@@ -303,7 +350,7 @@ export default function AdminOverviewPage() {
                                                 fill="var(--primary)"
                                                 fontWeight="bold"
                                             >
-                                                {v.request_count}
+                                                {velVal}
                                             </text>
                                         </g>
                                     )

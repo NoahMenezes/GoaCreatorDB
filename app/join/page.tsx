@@ -68,6 +68,7 @@ function JoinContent() {
     // Common auth fields
     const [email, setEmail] = useState('')
     const [password, setPassword] = useState('')
+    const [agreedToTerms, setAgreedToTerms] = useState(false)
 
     const handleContinue = (role: 'business' | 'creator') => {
         if (role === 'business') {
@@ -81,6 +82,10 @@ function JoinContent() {
 
     const handleRegister = async (e: React.FormEvent) => {
         e.preventDefault()
+        if (!agreedToTerms) {
+            setError('You must accept the Terms and Collaboration Guidelines to create an account.')
+            return
+        }
         setLoading(true)
         setError(null)
 
@@ -89,6 +94,7 @@ function JoinContent() {
                 email,
                 password,
                 role: selectedRole,
+                accept_terms: agreedToTerms,
                 businessData: selectedRole === 'business'
                     ? {
                         business_name: businessName,
@@ -573,6 +579,39 @@ function JoinContent() {
                                                 className="w-full rounded-sm border border-border bg-background px-3.5 py-2 text-xs sm:text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
                                             />
                                         </div>
+                                    </div>
+
+                                    {/* Terms & Guidelines Acceptance */}
+                                    <div className="border border-border bg-muted/30 p-3.5 flex items-start gap-3">
+                                        <input
+                                            type="checkbox"
+                                            id="join-terms"
+                                            checked={agreedToTerms}
+                                            onChange={(e) => setAgreedToTerms(e.target.checked)}
+                                            className="size-4 mt-0.5 border-border text-primary focus:ring-primary cursor-pointer shrink-0"
+                                        />
+                                        <label
+                                            htmlFor="join-terms"
+                                            className="text-xs text-muted-foreground leading-relaxed cursor-pointer select-none"
+                                        >
+                                            I accept the{' '}
+                                            <Link
+                                                href="/guidelines#terms"
+                                                target="_blank"
+                                                className="font-bold text-foreground hover:text-primary underline underline-offset-2"
+                                            >
+                                                Terms
+                                            </Link>{' '}
+                                            and{' '}
+                                            <Link
+                                                href="/guidelines"
+                                                target="_blank"
+                                                className="font-bold text-foreground hover:text-primary underline underline-offset-2"
+                                            >
+                                                Collaboration Guidelines
+                                            </Link>
+                                            .
+                                        </label>
                                     </div>
 
                                     <button

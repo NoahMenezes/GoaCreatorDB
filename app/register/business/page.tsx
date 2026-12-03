@@ -101,7 +101,7 @@ export default function RegisterBusinessPage() {
             return
         }
         if (!agreedToTerms) {
-            setError('You must agree to the Terms of Service and Privacy Policy.')
+            setError('You must accept the Terms and Collaboration Guidelines to register.')
             return
         }
 
@@ -116,6 +116,7 @@ export default function RegisterBusinessPage() {
                 email: workEmail.trim(),
                 password,
                 role: 'business',
+                accept_terms: agreedToTerms,
                 businessData: {
                     business_name: businessName.trim(),
                     industry,
@@ -457,23 +458,31 @@ export default function RegisterBusinessPage() {
                                     </div>
                                 </div>
 
-                                {/* Terms & Conditions Box */}
-                                <div className="rounded-sm border border-border bg-muted/30 p-3.5 sm:p-4 flex items-center gap-3">
+                                {/* Terms & Guidelines Box */}
+                                <div className="border border-border bg-muted/30 p-3.5 sm:p-4 flex items-start gap-3">
                                     <input
                                         type="checkbox"
                                         id="terms"
                                         checked={agreedToTerms}
                                         onChange={(e) => setAgreedToTerms(e.target.checked)}
-                                        className="size-4 rounded border-border text-primary focus:ring-primary cursor-pointer shrink-0"
+                                        className="size-4 mt-0.5 border-border text-primary focus:ring-primary cursor-pointer shrink-0"
                                     />
                                     <label htmlFor="terms" className="text-xs text-muted-foreground leading-relaxed cursor-pointer select-none">
-                                        I agree to the{' '}
-                                        <Link href="#" className="font-bold text-foreground hover:underline">
-                                            GoaConnect Terms of Service
+                                        I accept the{' '}
+                                        <Link
+                                            href="/guidelines#terms"
+                                            target="_blank"
+                                            className="font-bold text-foreground hover:text-primary underline underline-offset-2"
+                                        >
+                                            Terms
                                         </Link>{' '}
                                         and{' '}
-                                        <Link href="#" className="font-bold text-foreground hover:underline">
-                                            Privacy Policy
+                                        <Link
+                                            href="/guidelines"
+                                            target="_blank"
+                                            className="font-bold text-foreground hover:text-primary underline underline-offset-2"
+                                        >
+                                            Guidelines
                                         </Link>{' '}
                                         for Goan Businesses.
                                     </label>

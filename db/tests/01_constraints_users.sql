@@ -15,10 +15,22 @@ DECLARE
   v_old_updated TIMESTAMPTZ;
   v_new_updated TIMESTAMPTZ;
 BEGIN
-  -- 1. Positive: valid user insert
+  -- 1. Negative: users.terms_accepted_at NOT NULL
   BEGIN
     INSERT INTO users (email, password_hash, role)
-    VALUES ('valid_user@test.com', 'hashed_pw', 'creator')
+    VALUES ('no_terms@test.com', 'hashed_pw', 'creator');
+
+    INSERT INTO test_results (test_name, status, message)
+    VALUES ('users.terms_accepted_at NOT NULL', 'FAIL', 'Inserted user without terms_accepted_at');
+  EXCEPTION WHEN not_null_violation THEN
+    INSERT INTO test_results (test_name, status, message)
+    VALUES ('users.terms_accepted_at NOT NULL', 'PASS', 'Rejected user without terms_accepted_at');
+  END;
+
+  -- 2. Positive: valid user insert
+  BEGIN
+    INSERT INTO users (email, password_hash, role, terms_accepted_at)
+    VALUES ('valid_user@test.com', 'hashed_pw', 'creator', now())
     RETURNING user_id, updated_at INTO v_uid, v_old_updated;
 
     INSERT INTO test_results (test_name, status, message)
@@ -30,8 +42,8 @@ BEGIN
 
   -- 2. Negative: users.email citext UNIQUE (exact & case-insensitive)
   BEGIN
-    INSERT INTO users (email, password_hash, role)
-    VALUES ('VALID_USER@test.com', 'hashed_pw2', 'business');
+    INSERT INTO users (email, password_hash, role, terms_accepted_at)
+    VALUES ('VALID_USER@test.com', 'hashed_pw2', 'business', now());
 
     INSERT INTO test_results (test_name, status, message)
     VALUES ('uq_users_email (citext unique)', 'FAIL', 'Duplicate case-insensitive email was allowed');
@@ -42,8 +54,8 @@ BEGIN
 
   -- 3. Negative: users.role check constraint
   BEGIN
-    INSERT INTO users (email, password_hash, role)
-    VALUES ('invalid_role@test.com', 'hashed_pw', 'superadmin');
+    INSERT INTO users (email, password_hash, role, terms_accepted_at)
+    VALUES ('invalid_role@test.com', 'hashed_pw', 'superadmin', now());
 
     INSERT INTO test_results (test_name, status, message)
     VALUES ('ck_users_role', 'FAIL', 'Invalid role superadmin was allowed');
@@ -81,9 +93,6 @@ BEGIN
     INSERT INTO test_results (test_name, status, message)
     VALUES ('trg_users_set_updated_at', 'FAIL', SQLERRM);
   END;
-
-  -- Cleanup
-  DELETE FROM users WHERE email LIKE '%@test.com';
 END $test$;
 
 SELECT status, test_name, message FROM test_results ORDER BY id;

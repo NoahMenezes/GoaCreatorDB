@@ -19,8 +19,8 @@ import {
     Star,
     Users,
     Utensils,
-    X,
 } from 'lucide-react'
+import { BookingBriefDialog } from '@/components/requests/booking-brief-dialog'
 
 // ─── Interfaces ──────────────────────────────────────────────────────────────
 
@@ -114,15 +114,8 @@ export default function BusinessCreatorProfilePage() {
     const [isShortlisted, setIsShortlisted] = useState(false)
     const [shortlistLoading, setShortlistLoading] = useState(false)
 
-    // Collab booking modal state
+    // Booking brief modal state
     const [isCollabModalOpen, setIsCollabModalOpen] = useState(false)
-    const [selectedAddons, setSelectedAddons] = useState<string[]>(['reel'])
-    const [campaignBrief, setCampaignBrief] = useState(
-        'Monsoon Weekend Tasting Menu & Heritage Sourdough Walkthrough'
-    )
-    const [requestSubmitting, setRequestSubmitting] = useState(false)
-    const [requestSuccess, setRequestSuccess] = useState(false)
-    const [requestError, setRequestError] = useState<string | null>(null)
 
     const loadCreator = useCallback(async () => {
         if (!creatorId || isNaN(creatorId)) {
@@ -198,76 +191,6 @@ export default function BusinessCreatorProfilePage() {
             console.error('Shortlist toggle failed:', err)
         } finally {
             setShortlistLoading(false)
-        }
-    }
-
-    // Modal Addons Calculation
-    const profileBaseRate = data?.profile?.min_paid_rate ? Number(data.profile.min_paid_rate) : 14000
-    const addonPrices: Record<string, number> = {
-        reel: 0,
-        carousel: 6000,
-        stories: 4500,
-        license: 0,
-    }
-
-    const calculatedTotal =
-        profileBaseRate +
-        selectedAddons.reduce((acc, curr) => acc + (addonPrices[curr] || 0), 0)
-
-    const toggleAddon = (id: string) => {
-        if (id === 'reel') return
-        setSelectedAddons((prev) =>
-            prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-        )
-    }
-
-    const handleSendRequest = async (e: React.FormEvent) => {
-        e.preventDefault()
-        setRequestSubmitting(true)
-        setRequestError(null)
-
-        const selectedDeliverablesText = selectedAddons
-            .map((id) => {
-                if (id === 'reel') return '1 Dedicated Instagram Reel (30–60s)'
-                if (id === 'carousel') return 'Photo Carousel (6–10 slides)'
-                if (id === 'stories') return 'Story Sequence (3–5x frames)'
-                if (id === 'license') return 'Full Commercial License (6 Mos)'
-                return id
-            })
-            .join(', ')
-
-        const futureDeadline = new Date(Date.now() + 14 * 86400000).toISOString().split('T')[0]
-
-        try {
-            const res = await fetch('/api/requests', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'include',
-                body: JSON.stringify({
-                    creator_id: creatorId,
-                    collab_type: 'paid',
-                    offered_amount: calculatedTotal,
-                    offer_details: campaignBrief,
-                    deliverables: selectedDeliverablesText,
-                    deadline: futureDeadline,
-                    message: `Booking request for ${data?.profile?.full_name}: ${campaignBrief}`,
-                }),
-            })
-
-            const resData = await res.json()
-            if (!res.ok || !resData.success) {
-                throw new Error(resData.error || 'Failed to submit collaboration request')
-            }
-
-            setRequestSuccess(true)
-            setTimeout(() => {
-                setIsCollabModalOpen(false)
-                setRequestSuccess(false)
-            }, 2000)
-        } catch (err) {
-            setRequestError(err instanceof Error ? err.message : 'Error sending request')
-        } finally {
-            setRequestSubmitting(false)
         }
     }
 
@@ -862,172 +785,17 @@ export default function BusinessCreatorProfilePage() {
                 )}
             </section>
 
-            {/* Collaboration Booking Modal */}
-            {isCollabModalOpen && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4">
-                    <div className="relative w-full max-w-xl border border-border bg-card p-6 sm:p-8 shadow-2xl space-y-6 max-h-[90vh] overflow-y-auto rounded-sm">
-                        <button
-                            type="button"
-                            onClick={() => setIsCollabModalOpen(false)}
-                            aria-label="Close modal"
-                            className="absolute top-5 right-5 size-8 bg-muted flex items-center justify-center text-muted-foreground hover:text-foreground cursor-pointer rounded-sm"
-                        >
-                            <X className="size-4" />
-                        </button>
-
-                        <div className="space-y-1.5 border-b border-border pb-4">
-                            <div className="inline-flex items-center gap-1.5 bg-primary/10 border border-primary/20 px-2.5 py-0.5 text-[11px] font-bold text-primary uppercase">
-                                <ShieldCheck className="size-3.5 text-primary" />
-                                <span>Verified Collaboration</span>
-                            </div>
-                            <h2 className="text-xl font-extrabold text-foreground tracking-tight">
-                                Send Collaboration Request
-                            </h2>
-                            <p className="text-xs text-muted-foreground">
-                                Propose a campaign to <strong className="text-foreground">{profile.full_name}</strong>. Deliverables and compensation terms are recorded directly in the agreement.
-                            </p>
-                        </div>
-
-                        {requestSuccess ? (
-                            <div className="p-8 text-center space-y-3">
-                                <ShieldCheck className="size-10 text-primary mx-auto" />
-                                <h3 className="text-base font-bold text-foreground">
-                                    Request Submitted Successfully
-                                </h3>
-                                <p className="text-xs text-muted-foreground">
-                                    ₹{calculatedTotal.toLocaleString('en-IN')} offer submitted to {profile.full_name}.
-                                </p>
-                            </div>
-                        ) : (
-                            <form onSubmit={handleSendRequest} className="space-y-4">
-                                {requestError && (
-                                    <div className="p-3 border border-destructive/20 bg-destructive/5 text-destructive text-xs font-semibold rounded-sm">
-                                        {requestError}
-                                    </div>
-                                )}
-
-                                <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-foreground">
-                                        Creator
-                                    </label>
-                                    <div className="border border-border bg-muted/40 px-3 py-2 text-xs font-semibold text-foreground rounded-sm">
-                                        {profile.full_name} ({profile.location})
-                                    </div>
-                                </div>
-
-                                <div className="space-y-1.5">
-                                    <label className="text-xs font-bold text-foreground">
-                                        Campaign Brief &amp; Objectives
-                                    </label>
-                                    <input
-                                        type="text"
-                                        required
-                                        value={campaignBrief}
-                                        onChange={(e) => setCampaignBrief(e.target.value)}
-                                        className="w-full border border-border bg-background px-3 py-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary rounded-sm"
-                                    />
-                                </div>
-
-                                <div className="space-y-2">
-                                    <label className="text-xs font-bold text-foreground">
-                                        Deliverables
-                                    </label>
-                                    <div className="space-y-2">
-                                        {[
-                                            {
-                                                id: 'reel',
-                                                label: '1 Dedicated Instagram Reel (30–60s)',
-                                                cost: `Base (₹${profileBaseRate.toLocaleString('en-IN')})`,
-                                            },
-                                            { id: 'carousel', label: 'Photo Carousel (6–10 slides)', cost: '+₹6,000' },
-                                            { id: 'stories', label: 'Story Sequence (3–5x frames)', cost: '+₹4,500' },
-                                            { id: 'license', label: 'Full Commercial License (6 Mos)', cost: 'Included' },
-                                        ].map((deliv) => {
-                                            const isChecked = selectedAddons.includes(deliv.id)
-                                            return (
-                                                <div
-                                                    key={deliv.id}
-                                                    onClick={() => toggleAddon(deliv.id)}
-                                                    className={`border p-3 flex items-center justify-between text-xs cursor-pointer transition-colors rounded-sm ${
-                                                        isChecked
-                                                            ? 'border-primary bg-primary/10'
-                                                            : 'border-border bg-background hover:bg-muted'
-                                                    }`}
-                                                >
-                                                    <div className="flex items-center gap-2.5">
-                                                        <div
-                                                            className={`size-4 border flex items-center justify-center rounded-sm ${
-                                                                isChecked
-                                                                    ? 'bg-primary border-primary text-primary-foreground'
-                                                                    : 'border-border'
-                                                            }`}
-                                                        >
-                                                            {isChecked && <ShieldCheck className="size-3 stroke-[3]" />}
-                                                        </div>
-                                                        <span className="font-semibold text-foreground">
-                                                            {deliv.label}
-                                                        </span>
-                                                    </div>
-                                                    <span className="text-[11px] font-bold text-muted-foreground">
-                                                        {deliv.cost}
-                                                    </span>
-                                                </div>
-                                            )
-                                        })}
-                                    </div>
-                                </div>
-
-                                <div className="bg-muted p-4 border border-border space-y-2 rounded-sm">
-                                    <div className="flex items-center justify-between text-xs font-semibold">
-                                        <span className="text-muted-foreground">Base Deliverable:</span>
-                                        <span className="text-foreground">
-                                            ₹{profileBaseRate.toLocaleString('en-IN')}
-                                        </span>
-                                    </div>
-                                    {selectedAddons
-                                        .filter((a) => a !== 'reel')
-                                        .map((addon) => (
-                                            <div
-                                                key={addon}
-                                                className="flex items-center justify-between text-xs font-medium text-muted-foreground"
-                                            >
-                                                <span>
-                                                    +{' '}
-                                                    {addon === 'carousel'
-                                                        ? 'Photo Carousel'
-                                                        : 'Story Sequence'}
-                                                    :
-                                                </span>
-                                                <span>
-                                                    ₹{addonPrices[addon].toLocaleString('en-IN')}
-                                                </span>
-                                            </div>
-                                        ))}
-                                    <div className="flex items-center justify-between pt-2 border-t border-border text-sm font-bold">
-                                        <span className="text-foreground">Total Campaign Budget:</span>
-                                        <span className="text-primary font-black">
-                                            ₹{calculatedTotal.toLocaleString('en-IN')}
-                                        </span>
-                                    </div>
-                                </div>
-
-                                <button
-                                    type="submit"
-                                    disabled={requestSubmitting}
-                                    className="w-full bg-primary hover:bg-primary/90 text-primary-foreground font-semibold h-11 text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors disabled:opacity-50 rounded-sm"
-                                >
-                                    <ShieldCheck className="size-4" />
-                                    <span>
-                                        {requestSubmitting
-                                            ? 'Submitting Request...'
-                                            : 'Submit Collaboration Request'}
-                                    </span>
-                                </button>
-                            </form>
-                        )}
-                    </div>
-                </div>
-            )}
+            <BookingBriefDialog
+                open={isCollabModalOpen}
+                onClose={() => setIsCollabModalOpen(false)}
+                fixedCreator={{
+                    creator_id: profile.creator_id,
+                    full_name: profile.full_name,
+                    location: profile.location,
+                    min_paid_rate: profile.min_paid_rate,
+                    accepts_barter: profile.accepts_barter,
+                }}
+            />
         </main>
     )
 }

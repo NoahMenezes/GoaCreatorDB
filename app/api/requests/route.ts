@@ -3,51 +3,60 @@ import { NextResponse } from 'next/server'
 import { z } from 'zod'
 import { query, withTransaction } from '@/lib/db'
 import { requireAuth } from '@/lib/api-auth'
+import { jsonDbError, jsonSuccess, jsonZodError, parseJsonBody } from '@/lib/campaign-api'
 
-// Zod Schema for POST /api/requests
-const createRequestSchema = z
+const agreementItemInputSchema = z.object({
+  item_type: z.enum(['reel', 'story', 'post', 'video', 'other'], {
+    message: "item_type must be 'reel', 'story', 'post', 'video', or 'other'",
+  }),
+  platform: z.enum(['instagram', 'youtube'], {
+    message: "platform must be 'instagram' or 'youtube'",
+  }),
+  description: z.string().trim().min(1, { message: 'Each item requires a non-empty description' }),
+  sort_order: z.coerce.number().int().min(1).optional(),
+})
+
+const createBookingSchema = z
   .object({
     creator_id: z.coerce.number().int().positive({ message: 'Valid creator_id is required' }),
     collab_type: z.enum(['paid', 'barter', 'hybrid'], {
       message: "collab_type must be 'paid', 'barter', or 'hybrid'",
     }),
-    offered_amount: z.coerce.number().min(0, { message: 'offered_amount must be >= 0' }).default(0),
-    deliverables: z.union([
-      z.string().min(1, { message: 'deliverables cannot be empty' }),
-      z.array(z.string()).min(1, { message: 'deliverables cannot be empty' }),
-    ]),
+    offered_amount: z.coerce.number().int().min(0, { message: 'offered_amount must be >= 0' }).default(0),
     offer_details: z.string().optional().nullable(),
     message: z.string().optional().nullable(),
-    deadline: z.string().min(1, { message: 'deadline is required' }),
+    terms_text: z.string().trim().min(1, { message: 'terms_text is required' }),
+    guidelines_version: z.string().trim().min(1).default('2026-12-v1'),
+    guidelines_accepted: z.boolean().optional(),
+    acceptGuidelines: z.boolean().optional(),
+    items: z
+      .array(agreementItemInputSchema)
+      .min(1, { message: 'At least one structured deliverable item is required' }),
+    deadline: z.unknown().optional(),
   })
   .superRefine((data, ctx) => {
-    // Paid and hybrid require offered_amount > 0
+    if (data.deadline !== undefined && data.deadline !== null && data.deadline !== '') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Deadline cannot be set at booking; set it after the agreement is signed',
+        path: ['deadline'],
+      })
+    }
+
+    if (data.guidelines_accepted !== true && data.acceptGuidelines !== true) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'You must accept the GoaConnect collaboration guidelines before booking',
+        path: ['guidelines_accepted'],
+      })
+    }
+
     if ((data.collab_type === 'paid' || data.collab_type === 'hybrid') && data.offered_amount <= 0) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'offered_amount must be greater than 0 for paid and hybrid collaborations',
         path: ['offered_amount'],
       })
-    }
-
-    // Deadline must be in the future
-    const deadlineDate = new Date(data.deadline)
-    if (isNaN(deadlineDate.getTime())) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'Invalid deadline date format',
-        path: ['deadline'],
-      })
-    } else {
-      const todayStr = new Date().toISOString().split('T')[0]
-      const deadlineStr = deadlineDate.toISOString().split('T')[0]
-      if (deadlineStr <= todayStr) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: 'Deadline must be in the future',
-          path: ['deadline'],
-        })
-      }
     }
   })
 
@@ -58,6 +67,7 @@ export async function GET(request: Request) {
   const { searchParams } = new URL(request.url)
   const status = searchParams.get('status')?.trim()
   const q = searchParams.get('q')?.trim()
+  const overdueOnly = searchParams.get('overdue') === 'true' || searchParams.get('overdue') === '1'
   const role = auth.role
   const userId = Number(auth.user.user_id)
 
@@ -85,19 +95,45 @@ export async function GET(request: Request) {
         c.full_name AS creator_name,
         (SELECT handle FROM social_accounts sa WHERE sa.creator_id = c.creator_id LIMIT 1) AS creator_handle,
         CASE
-          WHEN cr.status IN ('accepted', 'completed') THEN b.contact_phone
+          WHEN cr.status IN ('accepted', 'disputed', 'completed') THEN b.contact_phone
           ELSE NULL
         END AS contact_phone,
+        vp.agreement_id,
+        vp.agreement_version,
+        vp.agreement_status,
+        vp.guidelines_version,
+        vp.business_signed_at,
+        vp.creator_signed_at,
+        vp.total_items,
+        vp.submitted_items,
+        vp.approved_items,
+        vp.revision_requested_items,
+        vp.deadline_set_at,
+        vp.work_submitted_at,
+        vp.work_approved_at,
+        vp.completed_at,
+        vp.current_stage,
+        vp.is_overdue,
+        vp.can_escalate_missing_deadline,
+        vp.can_escalate_unreviewed_submission,
+        vp.has_open_dispute,
+        vp.open_dispute_id,
+        (SELECT d.respondent_id FROM disputes d WHERE d.dispute_id = vp.open_dispute_id AND d.respondent_responded_at IS NULL) AS awaiting_dispute_respondent_id,
+        vp.dispute_count,
+        vp.latest_dispute_status,
+        vp.latest_dispute_outcome,
+        vp.business_is_restricted,
+        vp.creator_is_restricted,
         COUNT(*) OVER() AS total_count
       FROM collaboration_requests cr
       JOIN businesses b ON cr.business_id = b.business_id
       JOIN creators c ON cr.creator_id = c.creator_id
+      LEFT JOIN v_campaign_progress vp ON cr.request_id = vp.request_id
     `
 
     const conditions: string[] = []
     const params: unknown[] = []
 
-    // Scoped by role
     if (role === 'creator') {
       params.push(userId)
       conditions.push(`c.user_id = $${params.length}`)
@@ -105,16 +141,19 @@ export async function GET(request: Request) {
       params.push(userId)
       conditions.push(`b.user_id = $${params.length}`)
     } else if (role !== 'admin') {
-      return NextResponse.json({ success: true, data: [], pagination: { total: 0, page, limit, totalPages: 0, hasNext: false, hasPrev: false } })
+      const emptyMeta = { page, limit, total: 0, totalPages: 0, hasNext: false, hasPrev: false }
+      return jsonSuccess([], { pagination: emptyMeta, meta: emptyMeta })
     }
 
-    // Filter by status
     if (status && status !== 'all') {
       params.push(status)
       conditions.push(`cr.status = $${params.length}`)
     }
 
-    // Search query
+    if (overdueOnly) {
+      conditions.push('vp.is_overdue = true')
+    }
+
     if (q) {
       params.push(`%${q}%`)
       const paramIdx = params.length
@@ -130,9 +169,8 @@ export async function GET(request: Request) {
       sql += ' WHERE ' + conditions.join(' AND ')
     }
 
-    sql += ' ORDER BY cr.requested_at DESC'
+    sql += ' ORDER BY cr.requested_at DESC, cr.request_id DESC'
 
-    // Pagination
     params.push(limit)
     sql += ` LIMIT $${params.length}`
     params.push(offset)
@@ -142,24 +180,21 @@ export async function GET(request: Request) {
     const total = res.rows.length > 0 ? Number(res.rows[0].total_count) : 0
     const totalPages = Math.ceil(total / limit)
 
-    // Format deliverables and clean up internal columns
     const data = res.rows.map((row) => {
       delete (row as Record<string, unknown>).total_count
       return row
     })
 
-    return NextResponse.json({
-      success: true,
-      data,
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages,
-        hasNext: page < totalPages,
-        hasPrev: page > 1,
-      },
-    })
+    const pagination = {
+      page,
+      limit,
+      total,
+      totalPages,
+      hasNext: page < totalPages,
+      hasPrev: page > 1,
+    }
+
+    return jsonSuccess(data, { pagination, meta: pagination })
   } catch (err) {
     console.error('Failed to fetch requests:', err)
     return NextResponse.json(
@@ -177,7 +212,6 @@ export async function POST(request: Request) {
   const queryId = url.searchParams.get('id')
   const queryAction = url.searchParams.get('action')
 
-  // Short-lived alias support for legacy POST /api/requests?id=...&action=...
   if (queryId && queryAction) {
     const { PATCH: patchHandler } = await import('@/app/api/requests/[id]/route')
     return patchHandler(request, { params: Promise.resolve({ id: queryId }) })
@@ -185,121 +219,81 @@ export async function POST(request: Request) {
 
   if (auth.role !== 'business') {
     return NextResponse.json(
-      { success: false, error: 'Only business accounts can create requests' },
+      { success: false, error: 'Only business accounts can create collaboration requests' },
       { status: 403 }
     )
   }
 
-  let body: unknown
-  try {
-    body = await request.json()
-  } catch {
-    return NextResponse.json(
-      { success: false, error: 'Invalid JSON request body' },
-      { status: 400 }
-    )
-  }
+  const parsedBody = await parseJsonBody(request)
+  if (!parsedBody.ok) return parsedBody.response
 
-  // Zod validation
-  const parseResult = createRequestSchema.safeParse(body)
+  const parseResult = createBookingSchema.safeParse(parsedBody.data)
   if (!parseResult.success) {
-    const firstIssue = parseResult.error.issues[0]
-    return NextResponse.json(
-      { success: false, error: firstIssue?.message || 'Validation failed', details: parseResult.error.issues },
-      { status: 400 }
-    )
+    return jsonZodError(parseResult.error)
   }
 
-  const { creator_id, collab_type, offered_amount, offer_details, deliverables, message, deadline } =
-    parseResult.data
+  const {
+    creator_id,
+    collab_type,
+    offered_amount,
+    offer_details,
+    message,
+    terms_text,
+    guidelines_version,
+    items,
+  } = parseResult.data
 
   const userId = Number(auth.user.user_id)
+  const normalizedItems = items.map((item, idx) => ({
+    item_type: item.item_type,
+    platform: item.platform,
+    description: item.description,
+    sort_order: item.sort_order ?? idx + 1,
+  }))
 
   try {
-    // 1. Look up business_id from session/database (never trust client)
-    let businessId = auth.businessId
-    if (!businessId) {
-      const bizRes = await query<{ business_id: number }>(
-        'SELECT business_id FROM businesses WHERE user_id = $1',
-        [userId]
-      )
-      if (bizRes.rows.length === 0) {
-        return NextResponse.json(
-          { success: false, error: 'Business profile not found for user' },
-          { status: 404 }
-        )
-      }
-      businessId = bizRes.rows[0].business_id
-    }
-
-    // 2. Verify creator exists
-    const creatorCheck = await query<{ creator_id: number }>(
-      'SELECT creator_id FROM creators WHERE creator_id = $1',
-      [creator_id]
-    )
-    if (creatorCheck.rows.length === 0) {
-      return NextResponse.json(
-        { success: false, error: 'Creator not found' },
-        { status: 404 }
-      )
-    }
-
-    // 3. Check for existing pending request between this business and creator
-    const pendingCheck = await query<{ request_id: number }>(
-      `SELECT request_id FROM collaboration_requests
-       WHERE business_id = $1 AND creator_id = $2 AND status = 'pending'`,
-      [businessId, creator_id]
-    )
-    if (pendingCheck.rows.length > 0) {
-      return NextResponse.json(
-        { success: false, error: 'A pending collaboration request already exists for this creator' },
-        { status: 409 }
-      )
-    }
-
-    const deliverableStr = typeof deliverables === 'string' ? deliverables : JSON.stringify(deliverables)
-
-    // 4. Insert request inside transaction with audit context
-    const insertRes = await withTransaction(userId, async (client) => {
-      return client.query<{ request_id: number }>(
-        `INSERT INTO collaboration_requests (
-           business_id, creator_id, collab_type, offered_amount, offer_details,
-           deliverables, message, deadline, status
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')
-         RETURNING request_id`,
+    const created = await withTransaction(userId, async (client) => {
+      const reqRes = await client.query<{ request_id: number }>(
+        `SELECT * FROM fn_create_campaign_request($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
         [
-          businessId,
+          userId,
           creator_id,
           collab_type,
           offered_amount,
           offer_details || null,
-          deliverableStr,
           message || null,
-          deadline,
+          terms_text,
+          guidelines_version,
+          JSON.stringify(normalizedItems),
         ]
       )
+      const reqRow = reqRes.rows[0]
+
+      const agRes = await client.query(
+        `SELECT * FROM agreements WHERE request_id = $1 AND status <> 'superseded' LIMIT 1`,
+        [reqRow.request_id]
+      )
+      const agreement = agRes.rows[0]
+
+      const itemsRes = agreement
+        ? await client.query(
+            `SELECT * FROM agreement_items WHERE agreement_id = $1 ORDER BY sort_order ASC`,
+            [agreement.agreement_id]
+          )
+        : { rows: [] }
+
+      return {
+        ...reqRow,
+        agreement,
+        items: itemsRes.rows,
+      }
     })
 
-    return NextResponse.json(
-      {
-        success: true,
-        data: { request_id: insertRes.rows[0].request_id },
-        message: 'Collaboration request created successfully',
-      },
-      { status: 201 }
-    )
+    return jsonSuccess(created, {
+      status: 201,
+      message: 'Collaboration request and agreement v1 created',
+    })
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : 'Failed to create collaboration request'
-    // Unique pending request constraint violation -> 409
-    if (errorMsg.includes('uq_requests_pending_pair') || errorMsg.includes('unique') || errorMsg.includes('duplicate')) {
-      return NextResponse.json(
-        { success: false, error: 'A pending collaboration request already exists for this creator' },
-        { status: 409 }
-      )
-    }
-    return NextResponse.json(
-      { success: false, error: errorMsg },
-      { status: 400 }
-    )
+    return jsonDbError(err, { fallbackMessage: 'Failed to create collaboration request' })
   }
 }

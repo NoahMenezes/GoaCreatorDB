@@ -1,9 +1,9 @@
 -- ============================================================================
 -- GoaConnect Database Demonstration Script
 -- File: docs/sql-demo.sql
--- Description: 29 labelled queries demonstrating real-world PostgreSQL 16 schema usage,
+-- Description: 35 labelled queries demonstrating real-world PostgreSQL 16 schema usage,
 --              joins, aggregations, subqueries, CTEs, window functions, views,
---              triggers, transactional atomicity with ROLLBACK, and EXPLAIN ANALYZE.
+--              triggers, campaign governance functions, atomic ROLLBACKs, and EXPLAIN ANALYZE.
 -- ============================================================================
 
 -- ============================================================================
@@ -538,23 +538,33 @@ BEGIN;
 INSERT INTO audit_log (table_name, record_id, action, new_data, changed_by, changed_at)
 VALUES ('collaboration_requests', 999999, 'INSERT', '{"demo": "rollback_test"}'::jsonb, 1, now());
 
--- 2. Insert a temporary collaboration request
+-- 2. Insert a temporary collaboration request (deadline must remain NULL on insert)
 INSERT INTO collaboration_requests (
   business_id,
   creator_id,
   collab_type,
   offered_amount,
   deliverables,
-  deadline,
   status
 )
 VALUES (
   1,
-  1,
+  (
+    SELECT c.creator_id
+    FROM creators c
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM collaboration_requests cr
+      WHERE cr.business_id = 1
+        AND cr.creator_id = c.creator_id
+        AND cr.status = 'pending'
+    )
+    ORDER BY c.creator_id
+    LIMIT 1
+  ),
   'paid',
   25000,
   '1 Dedicated Reel (Rollback Test)',
-  CURRENT_DATE + INTERVAL '14 days',
   'pending'
 );
 
@@ -594,3 +604,191 @@ WHERE deadline = CURRENT_DATE + INTERVAL '14 days';
 
 -- Cleanup temporary demonstration index
 DROP INDEX idx_demo_collab_deadline;
+
+-- ============================================================================
+-- SECTION 10: CAMPAIGN WORKFLOW, GOVERNANCE & MODERATION ANALYTICS
+-- ============================================================================
+
+-- Query 30 [APPEND-ONLY LEDGER: A Campaign's Full Timeline]
+-- Selects a campaign with rich lifecycle activity (dispute + events) and renders
+-- its full chronological event log from campaign_events with resolved actor roles.
+WITH target_campaign AS (
+  SELECT request_id
+  FROM campaign_events
+  GROUP BY request_id
+  ORDER BY COUNT(*) DESC, request_id ASC
+  LIMIT 1
+)
+SELECT
+  ce.request_id,
+  ce.event_id,
+  ce.occurred_at AT TIME ZONE 'Asia/Kolkata' AS occurred_ist,
+  ce.event_type,
+  u.role AS actor_role,
+  u.email AS actor_email,
+  ce.details
+FROM campaign_events ce
+JOIN target_campaign tc ON ce.request_id = tc.request_id
+JOIN users u ON ce.actor_user_id = u.user_id
+ORDER BY ce.occurred_at ASC, ce.event_id ASC;
+
+-- Query 31 [AGGREGATION WITH HAVING: Guilty Counts per User]
+-- Aggregates resolved disputes where fault was assigned, listing repeat offenders
+-- ordered by guilty count alongside warnings and active restriction state.
+SELECT
+  u.user_id,
+  u.email,
+  u.role,
+  COUNT(d.dispute_id)::INT AS guilty_dispute_count,
+  MIN(d.resolved_at) AS first_fault_at,
+  MAX(d.resolved_at) AS latest_fault_at,
+  vs.warning_count,
+  vs.is_restricted,
+  vs.active_restriction_type
+FROM disputes d
+JOIN users u ON d.faulty_user_id = u.user_id
+JOIN v_user_standing vs ON u.user_id = vs.user_id
+WHERE d.status = 'resolved'
+  AND d.faulty_user_id IS NOT NULL
+GROUP BY u.user_id, u.email, u.role, vs.warning_count, vs.is_restricted, vs.active_restriction_type
+HAVING COUNT(d.dispute_id) >= 1
+ORDER BY guilty_dispute_count DESC, latest_fault_at DESC;
+
+-- Query 32 [MODERATION QUEUE: Users Needing Sanction Review]
+-- Queries v_user_standing for accounts whose 4th+ guilty finding has not yet
+-- received a temporary_block, suspension, or penalty linked to that dispute.
+SELECT
+  user_id,
+  email,
+  role,
+  guilty_count,
+  pending_review_dispute_count,
+  warning_count,
+  cancelled_after_signing_count,
+  unpaid_penalty_count,
+  unpaid_penalty_total,
+  is_restricted,
+  active_restriction_type,
+  needs_sanction_review
+FROM v_user_standing
+WHERE needs_sanction_review = true
+ORDER BY pending_review_dispute_count DESC, guilty_count DESC;
+
+-- Query 33 [LIFECYCLE TIMING: Average Time from Request to Signature]
+-- Measures how quickly agreements reach mutual signature (creator_signed_at -
+-- requested_at) and average negotiation versions across collaboration types.
+SELECT
+  cr.collab_type,
+  COUNT(*)::INT AS signed_campaigns,
+  ROUND(AVG(a.version)::numeric, 2) AS avg_agreement_version,
+  ROUND(
+    AVG(EXTRACT(EPOCH FROM (a.creator_signed_at - cr.requested_at)) / 3600.0)::numeric,
+    2
+  ) AS avg_hours_to_sign,
+  DATE_TRUNC('second', AVG(a.creator_signed_at - cr.requested_at)) AS avg_time_to_sign
+FROM collaboration_requests cr
+JOIN agreements a
+  ON a.request_id = cr.request_id
+ AND a.status = 'signed'
+WHERE a.creator_signed_at IS NOT NULL
+GROUP BY ROLLUP (cr.collab_type)
+ORDER BY cr.collab_type NULLS LAST;
+
+-- Query 34 [WINDOW FUNCTIONS: On-Time vs Late Deliverable Submissions]
+-- Compares each submission's IST calendar date against the signed campaign deadline,
+-- ranking submissions per campaign and computing overall shares via window functions.
+WITH classified_submissions AS (
+  SELECT
+    ds.submission_id,
+    ds.request_id,
+    ai.item_type,
+    ai.platform,
+    cr.deadline,
+    (ds.submitted_at AT TIME ZONE 'Asia/Kolkata')::date AS submitted_date_ist,
+    ds.status AS submission_status,
+    CASE
+      WHEN cr.deadline IS NULL THEN 'no_deadline'
+      WHEN (ds.submitted_at AT TIME ZONE 'Asia/Kolkata')::date <= cr.deadline THEN 'on_time'
+      ELSE 'late'
+    END AS timeliness_status,
+    ROW_NUMBER() OVER (
+      PARTITION BY ds.request_id
+      ORDER BY ds.submitted_at ASC, ds.submission_id ASC
+    ) AS campaign_submission_seq
+  FROM deliverable_submissions ds
+  JOIN agreement_items ai ON ds.item_id = ai.item_id
+  JOIN collaboration_requests cr ON ds.request_id = cr.request_id
+)
+SELECT
+  cs.submission_id,
+  cs.request_id,
+  cs.campaign_submission_seq,
+  cs.platform,
+  cs.item_type,
+  cs.deadline,
+  cs.submitted_date_ist,
+  cs.submission_status,
+  cs.timeliness_status,
+  COUNT(*) OVER (PARTITION BY cs.timeliness_status)::INT AS bucket_total,
+  ROUND(
+    COUNT(*) OVER (PARTITION BY cs.timeliness_status) * 100.0
+    / NULLIF(COUNT(*) OVER (), 0),
+    2
+  ) AS pct_of_all_submissions
+FROM classified_submissions cs
+ORDER BY cs.timeliness_status, cs.request_id, cs.campaign_submission_seq
+LIMIT 20;
+
+-- Query 35 [TRANSACTION DEMO with ROLLBACK: fn_resolve_dispute Atomicity]
+-- Resolves an eligible open dispute inside a transaction, inspects uncommitted
+-- dispute, request, and campaign_events mutations, then rolls back cleanly.
+BEGIN;
+
+SELECT set_config(
+  'app.user_id',
+  (SELECT user_id::text FROM users WHERE role = 'admin' ORDER BY user_id LIMIT 1),
+  true
+) AS acting_admin_user_id;
+
+WITH target_dispute AS (
+  SELECT dispute_id, request_id, respondent_id
+  FROM disputes
+  WHERE status = 'open'
+    AND (respondent_responded_at IS NOT NULL OR now() >= raised_at + interval '72 hours')
+  ORDER BY dispute_id
+  LIMIT 1
+)
+SELECT
+  res.dispute_id,
+  res.request_id,
+  res.status AS uncommitted_dispute_status,
+  res.outcome,
+  res.faulty_user_id,
+  res.resolved_at
+FROM target_dispute td
+CROSS JOIN LATERAL fn_resolve_dispute(
+  td.dispute_id,
+  (SELECT user_id FROM users WHERE role = 'admin' ORDER BY user_id LIMIT 1),
+  'complete',
+  td.respondent_id,
+  'SQL demo rollback test: verifying fn_resolve_dispute atomicity before ROLLBACK',
+  NULL
+) AS res;
+
+SELECT
+  d.dispute_id,
+  d.status AS dispute_status_in_tx,
+  cr.status AS request_status_in_tx,
+  ce.event_type AS latest_event_in_tx
+FROM disputes d
+JOIN collaboration_requests cr ON cr.request_id = d.request_id
+JOIN campaign_events ce ON ce.request_id = d.request_id
+WHERE d.admin_notes LIKE 'SQL demo rollback test:%'
+ORDER BY ce.event_id DESC
+LIMIT 1;
+
+ROLLBACK;
+
+SELECT COUNT(*) AS post_rollback_test_resolutions
+FROM disputes
+WHERE admin_notes LIKE 'SQL demo rollback test:%';

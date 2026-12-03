@@ -19,8 +19,8 @@ DECLARE
   v_now TIMESTAMPTZ := now();
 BEGIN
   SELECT location_id INTO v_loc FROM locations LIMIT 1;
-  INSERT INTO users (email, password_hash, role) VALUES ('admin_verifier@test.com', 'h', 'admin') RETURNING user_id INTO v_u_admin;
-  INSERT INTO users (email, password_hash, role) VALUES ('creator_metrics@test.com', 'h', 'creator') RETURNING user_id INTO v_u_creator;
+  INSERT INTO users (email, password_hash, role, terms_accepted_at) VALUES ('admin_verifier@test.com', 'h', 'admin', now()) RETURNING user_id INTO v_u_admin;
+  INSERT INTO users (email, password_hash, role, terms_accepted_at) VALUES ('creator_metrics@test.com', 'h', 'creator', now()) RETURNING user_id INTO v_u_creator;
   INSERT INTO creators (user_id, location_id, full_name) VALUES (v_u_creator, v_loc, 'Metric Creator') RETURNING creator_id INTO v_cr;
   INSERT INTO social_accounts (creator_id, platform, handle) VALUES (v_cr, 'instagram', 'metrics_insta') RETURNING account_id INTO v_acc;
 
@@ -122,10 +122,6 @@ BEGIN
     INSERT INTO test_results (test_name, status, message)
     VALUES ('fk_creator_metrics_verified_by ON DELETE RESTRICT', 'PASS', 'Blocked deletion of verifier user via FK RESTRICT');
   END;
-
-  -- Cleanup
-  DELETE FROM creator_metrics WHERE account_id = v_acc;
-  DELETE FROM users WHERE email LIKE '%@test.com';
 END $test$;
 
 SELECT status, test_name, message FROM test_results ORDER BY id;

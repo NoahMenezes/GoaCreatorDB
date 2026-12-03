@@ -19,8 +19,8 @@ DECLARE
   v_cr_id INT;
 BEGIN
   -- Setup test users and dummy location
-  INSERT INTO users (email, password_hash, role) VALUES ('biz_owner@test.com', 'hash', 'business') RETURNING user_id INTO v_u_biz;
-  INSERT INTO users (email, password_hash, role) VALUES ('creator_user@test.com', 'hash', 'creator') RETURNING user_id INTO v_u_cr;
+  INSERT INTO users (email, password_hash, role, terms_accepted_at) VALUES ('biz_owner@test.com', 'hash', 'business', now()) RETURNING user_id INTO v_u_biz;
+  INSERT INTO users (email, password_hash, role, terms_accepted_at) VALUES ('creator_user@test.com', 'hash', 'creator', now()) RETURNING user_id INTO v_u_cr;
   SELECT location_id INTO v_loc_id FROM locations LIMIT 1;
   INSERT INTO locations (area_name, taluka, district) VALUES ('DeleteMeLoc', 'Pernem', 'North Goa') RETURNING location_id INTO v_loc_dummy;
 
@@ -76,10 +76,6 @@ BEGIN
     INSERT INTO test_results (test_name, status, message)
     VALUES ('ck_creators_min_paid_rate', 'PASS', 'Rejected negative min_paid_rate');
   END;
-
-  -- Cleanup
-  DELETE FROM users WHERE email LIKE '%@test.com';
-  DELETE FROM locations WHERE location_id = v_loc_dummy;
 END $test$;
 
 SELECT status, test_name, message FROM test_results ORDER BY id;

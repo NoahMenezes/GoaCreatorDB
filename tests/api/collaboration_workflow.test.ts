@@ -1,617 +1,868 @@
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test'
 import { query, closePool } from '@/lib/db'
-import { loginUser, registerUser, setTestSessionToken, clearAllRateLimits } from '@/lib/auth'
+import { resetApiTestDatabase } from '@/tests/helpers/test-db'
+import {
+  loginUser,
+  registerUser,
+  setTestSessionToken,
+  clearAllRateLimits,
+} from '@/lib/auth'
+import { POST as createRequestHandler, GET as listRequestsHandler } from '@/app/api/requests/route'
+import {
+  GET as getRequestDetailHandler,
+  PATCH as patchRequestHandler,
+} from '@/app/api/requests/[id]/route'
+import {
+  GET as getAgreementsHandler,
+  POST as reviseAgreementHandler,
+} from '@/app/api/requests/[id]/agreements/route'
+import { POST as requestChangesHandler } from '@/app/api/requests/[id]/agreements/request-changes/route'
+import { POST as setDeadlineHandler } from '@/app/api/requests/[id]/deadline/route'
+import {
+  GET as getSubmissionsHandler,
+  POST as submitDeliverableHandler,
+} from '@/app/api/requests/[id]/submissions/route'
+import { PATCH as reviewSubmissionHandler } from '@/app/api/requests/[id]/submissions/[submissionId]/route'
+import { GET as getTimelineHandler } from '@/app/api/requests/[id]/timeline/route'
+import { POST as createReviewHandler } from '@/app/api/reviews/route'
+import { GET as getNotificationsHandler } from '@/app/api/notifications/route'
 
-// Route Handlers
-import { GET as getRequestsHandler, POST as postRequestsHandler } from '@/app/api/requests/route'
-import { GET as getRequestByIdHandler, PATCH as patchRequestHandler } from '@/app/api/requests/[id]/route'
-import { GET as getCollaborationsHandler } from '@/app/api/collaborations/route'
-import { GET as getReviewsHandler, POST as postReviewsHandler } from '@/app/api/reviews/route'
-import { GET as getShortlistHandler } from '@/app/api/shortlist/route'
-import { PUT as putShortlistHandler, DELETE as deleteShortlistHandler } from '@/app/api/shortlist/[creatorId]/route'
-import { GET as getNotificationsHandler, PATCH as patchNotificationsHandler } from '@/app/api/notifications/route'
+function authedJsonRequest(
+  url: string,
+  method: string,
+  token: string,
+  body?: unknown
+): Request {
+  return new Request(url, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      cookie: `goa_session=${token}`,
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  })
+}
 
-describe('Collaboration Workflow Integration Suite', () => {
+function authedGetRequest(url: string, token: string): Request {
+  return new Request(url, {
+    method: 'GET',
+    headers: {
+      cookie: `goa_session=${token}`,
+    },
+  })
+}
+
+function futureDateIST(daysFromNow: number): string {
+  const target = new Date(Date.now() + daysFromNow * 24 * 60 * 60 * 1000)
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(target)
+}
+
+describe('Managed Campaign Collaboration Workflow Suite', () => {
   let bizToken: string
-  let bizId: number
-
+  let secondBizToken: string
   let creatorToken: string
+  let thirdPartyToken: string
   let creatorId: number
 
-  let thirdPartyToken: string
-  let thirdPartyUserId: number
-
-  let validLocationId: number
-  const createdRequestIds: number[] = []
-
   beforeAll(async () => {
-    // 1. Fetch valid location
+    clearAllRateLimits()
+    setTestSessionToken(null)
+    await resetApiTestDatabase()
+
     const locRes = await query<{ location_id: number }>('SELECT location_id FROM locations LIMIT 1')
-    validLocationId = locRes.rows[0].location_id
+    const validLocationId = locRes.rows[0].location_id
 
-    // 2. Clean up any leftover test data
-    await query(`
-      DELETE FROM reviews WHERE request_id IN (
-        SELECT request_id FROM collaboration_requests WHERE message = 'WORKFLOW_TEST'
-      );
-      DELETE FROM collaboration_requests WHERE message = 'WORKFLOW_TEST';
-      DELETE FROM shortlists WHERE note = 'WORKFLOW_TEST_NOTE';
-      DELETE FROM sessions WHERE user_id IN (SELECT user_id FROM users WHERE email = 'thirdparty@workflowtest.com');
-      DELETE FROM creators WHERE user_id IN (SELECT user_id FROM users WHERE email = 'thirdparty@workflowtest.com');
-      DELETE FROM users WHERE email = 'thirdparty@workflowtest.com';
-    `)
-
-    // 3. Login seeded business (Café Palmeira)
     const bizLogin = await loginUser('palmeira@goaconnect.in', 'business123')
     bizToken = bizLogin.token
-    bizId = (bizLogin.profile as { business_id: number }).business_id
 
-    // 4. Login seeded creator (Rahul Naik)
     const creatorLogin = await loginUser('rahul@goaconnect.in', 'creator123')
     creatorToken = creatorLogin.token
-    creatorId = (creatorLogin.profile as { creator_id: number }).creator_id
 
-    // 5. Register third-party user (to test 404 unauthorized request access)
+    const creatorRow = await query<{ creator_id: number }>(
+      'SELECT creator_id FROM creators WHERE user_id = $1',
+      [creatorLogin.user.user_id]
+    )
+    creatorId = creatorRow.rows[0].creator_id
+
+    const secondBizReg = await registerUser({
+      email: 'second_biz_collab@collabtest.com',
+      password: 'password123',
+      role: 'business',
+      location_id: validLocationId,
+      accept_terms: true,
+      businessData: {
+        business_name: 'Collab Test Bistro',
+        contact_phone: '+91 98220 55555',
+      },
+    })
+    secondBizToken = secondBizReg.token
+
     const thirdPartyReg = await registerUser({
-      email: 'thirdparty@workflowtest.com',
+      email: 'thirdparty_collab@collabtest.com',
       password: 'password123',
       role: 'creator',
       location_id: validLocationId,
-      creatorData: { full_name: 'Third Party Creator' },
+      accept_terms: true,
+      creatorData: {
+        full_name: 'Third Party Collab Creator',
+        bio: 'Unauthorized snooper creator',
+      },
     })
     thirdPartyToken = thirdPartyReg.token
-    thirdPartyUserId = thirdPartyReg.user.user_id
-  })
+  }, 30000)
 
   afterAll(async () => {
     setTestSessionToken(null)
-    if (createdRequestIds.length > 0) {
-      await query('DELETE FROM reviews WHERE request_id = ANY($1)', [createdRequestIds])
-      await query('DELETE FROM collaboration_requests WHERE request_id = ANY($1)', [createdRequestIds])
-    }
-    await query(`
-      DELETE FROM shortlists WHERE note = 'WORKFLOW_TEST_NOTE';
-      DELETE FROM sessions WHERE user_id = ${thirdPartyUserId};
-      DELETE FROM creators WHERE user_id = ${thirdPartyUserId};
-      DELETE FROM users WHERE user_id = ${thirdPartyUserId};
-    `)
     clearAllRateLimits()
     await closePool()
   })
 
-  // ===========================================================================
-  // 1. FULL HAPPY PATH WORKFLOW
-  // ===========================================================================
-  describe('Full Happy Path Workflow', () => {
-    let happyRequestId: number
-    const futureDate = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
-
-    it('1. Business creates a paid collaboration request (POST /api/requests)', async () => {
-      setTestSessionToken(bizToken)
-
-      const req = new Request('http://localhost:3000/api/requests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          creator_id: creatorId,
-          collab_type: 'paid',
-          offered_amount: 15000,
-          deliverables: '1 Instagram Reel + 2 Stories',
-          offer_details: 'Promote our weekend brunch special',
-          message: 'WORKFLOW_TEST',
-          deadline: futureDate,
-        }),
-      })
-
-      const res = await postRequestsHandler(req)
-      expect(res.status).toBe(201)
-      const body = await res.json()
-      expect(body.success).toBe(true)
-      expect(body.data).toHaveProperty('request_id')
-
-      happyRequestId = body.data.request_id
-      createdRequestIds.push(happyRequestId)
-    })
-
-    it('2. Creator views received requests with counterpart business name (GET /api/requests)', async () => {
-      setTestSessionToken(creatorToken)
-
-      const req = new Request('http://localhost:3000/api/requests?status=pending')
-      const res = await getRequestsHandler(req)
-      expect(res.status).toBe(200)
-      const body = await res.json()
-      expect(body.success).toBe(true)
-      expect(Array.isArray(body.data)).toBe(true)
-
-      const found = body.data.find((r: { request_id: number }) => r.request_id === happyRequestId)
-      expect(found).toBeDefined()
-      expect(found.business_name).toContain('Palmeira')
-      expect(found.status).toBe('pending')
-      expect(found.contact_phone).toBeNull() // Hidden while pending!
-    })
-
-    it('3. Creator accepts request via PL/pgSQL transaction (PATCH /api/requests/[id])', async () => {
-      setTestSessionToken(creatorToken)
-
-      const req = new Request(`http://localhost:3000/api/requests/${happyRequestId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'accept' }),
-      })
-
-      const res = await patchRequestHandler(req, { params: Promise.resolve({ id: String(happyRequestId) }) })
-      expect(res.status).toBe(200)
-      const body = await res.json()
-      expect(body.success).toBe(true)
-      expect(body.data.status).toBe('accepted')
-      expect(body.data.responded_at).not.toBeNull()
-    })
-
-    it('4. Collaboration appears in v_collaborations for both parties with business_name (GET /api/collaborations)', async () => {
-      // Creator checks collaborations
-      setTestSessionToken(creatorToken)
-      const creatorRes = await getCollaborationsHandler(new Request(`http://localhost:3000/api/collaborations?id=${happyRequestId}`))
-      expect(creatorRes.status).toBe(200)
-      const creatorBody = await creatorRes.json()
-      expect(creatorBody.success).toBe(true)
-      expect(creatorBody.data.business_name).toContain('Palmeira')
-      expect(creatorBody.data.status).toBe('accepted')
-
-      // Business checks collaborations
-      setTestSessionToken(bizToken)
-      const bizRes = await getCollaborationsHandler(new Request(`http://localhost:3000/api/collaborations?id=${happyRequestId}`))
-      expect(bizRes.status).toBe(200)
-      const bizBody = await bizRes.json()
-      expect(bizBody.success).toBe(true)
-      expect(bizBody.data.creator_name).toContain('Rahul Naik')
-      expect(bizBody.data.status).toBe('accepted')
-    })
-
-    it('5. Business completes collaboration via PL/pgSQL transaction (PATCH /api/requests/[id])', async () => {
-      setTestSessionToken(bizToken)
-
-      const req = new Request(`http://localhost:3000/api/requests/${happyRequestId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'complete' }),
-      })
-
-      const res = await patchRequestHandler(req, { params: Promise.resolve({ id: String(happyRequestId) }) })
-      expect(res.status).toBe(200)
-      const body = await res.json()
-      expect(body.success).toBe(true)
-      expect(body.data.status).toBe('completed')
-    })
-
-    it('6. Both parties leave mutual reviews after completion (POST /api/reviews)', async () => {
-      // 1. Creator reviews Business
-      setTestSessionToken(creatorToken)
-      const creatorReviewReq = new Request('http://localhost:3000/api/reviews', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          request_id: happyRequestId,
-          rating: 5,
-          comment: 'Great team and prompt payment!',
-        }),
-      })
-      const cRevRes = await postReviewsHandler(creatorReviewReq)
-      expect(cRevRes.status).toBe(201)
-      const cRevBody = await cRevRes.json()
-      expect(cRevBody.success).toBe(true)
-
-      // 2. Business reviews Creator
-      setTestSessionToken(bizToken)
-      const bizReviewReq = new Request('http://localhost:3000/api/reviews', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          request_id: happyRequestId,
-          rating: 5,
-          comment: 'Exceptional Reel quality and engagement!',
-        }),
-      })
-      const bRevRes = await postReviewsHandler(bizReviewReq)
-      expect(bRevRes.status).toBe(201)
-      const bRevBody = await bRevRes.json()
-      expect(bRevBody.success).toBe(true)
-
-      // 3. Public reviews query by creator_id returns the review
-      const publicRevRes = await getReviewsHandler(new Request(`http://localhost:3000/api/reviews?creator_id=${creatorId}`))
-      expect(publicRevRes.status).toBe(200)
-      const publicRevBody = await publicRevRes.json()
-      expect(publicRevBody.success).toBe(true)
-      const foundReview = publicRevBody.data.find((r: { request_id: number }) => r.request_id === happyRequestId)
-      expect(foundReview).toBeDefined()
-      expect(foundReview.rating).toBe(5)
-      expect(foundReview.comment).toBe('Exceptional Reel quality and engagement!')
-    })
-  })
-
-  // ===========================================================================
-  // 2. ILLEGAL TRANSITIONS (MUST RETURN 409)
-  // ===========================================================================
-  describe('Illegal Status Transitions', () => {
-    let pendingReqId: number
-    const futureDate = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
-
-    beforeAll(async () => {
-      setTestSessionToken(bizToken)
-      const req = new Request('http://localhost:3000/api/requests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+  // ---------------------------------------------------------------------------
+  // 1. Booking Validation & Role Checks
+  // ---------------------------------------------------------------------------
+  describe('POST /api/requests validation & authorization', () => {
+    it('rejects unaccepted guidelines, missing terms/items, and deadline in booking payload with 400', async () => {
+      const noGuidelines = await createRequestHandler(
+        authedJsonRequest('http://localhost:3000/api/requests', 'POST', bizToken, {
           creator_id: creatorId,
           collab_type: 'paid',
           offered_amount: 10000,
-          deliverables: '1 Reel',
-          message: 'WORKFLOW_TEST',
-          deadline: futureDate,
-        }),
-      })
-      const res = await postRequestsHandler(req)
-      const data = await res.json()
-      pendingReqId = data.data.request_id
-      createdRequestIds.push(pendingReqId)
-    })
-
-    it('Illegal transition: Creator attempts to complete a pending request (returns 409)', async () => {
-      setTestSessionToken(creatorToken)
-
-      const req = new Request(`http://localhost:3000/api/requests/${pendingReqId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'complete' }),
-      })
-
-      const res = await patchRequestHandler(req, { params: Promise.resolve({ id: String(pendingReqId) }) })
-      expect(res.status).toBe(409)
-      const body = await res.json()
-      expect(body.success).toBe(false)
-      expect(body.error).toBeDefined()
-    })
-
-    it('Illegal transition: Business attempts to complete a request while still pending (returns 409)', async () => {
-      setTestSessionToken(bizToken)
-
-      const req = new Request(`http://localhost:3000/api/requests/${pendingReqId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'complete' }),
-      })
-
-      const res = await patchRequestHandler(req, { params: Promise.resolve({ id: String(pendingReqId) }) })
-      expect(res.status).toBe(409)
-      const body = await res.json()
-      expect(body.success).toBe(false)
-      expect(body.error).toContain('must be accepted')
-    })
-
-    it('Illegal transition: Creator cannot cancel pending request directly (must reject) (returns 409)', async () => {
-      setTestSessionToken(creatorToken)
-
-      const req = new Request(`http://localhost:3000/api/requests/${pendingReqId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'cancel' }),
-      })
-
-      const res = await patchRequestHandler(req, { params: Promise.resolve({ id: String(pendingReqId) }) })
-      expect(res.status).toBe(409)
-      const body = await res.json()
-      expect(body.success).toBe(false)
-      expect(body.error).toContain('reject pending requests')
-
-      // Properly reject it so that this pending pair is cleared for subsequent tests
-      await patchRequestHandler(
-        new Request(`http://localhost:3000/api/requests/${pendingReqId}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'reject' }),
-        }),
-        { params: Promise.resolve({ id: String(pendingReqId) }) }
+          terms_text: 'Post within timeline with #GoaConnect.',
+          items: [{ item_type: 'reel', platform: 'instagram', description: 'Main venue reel' }],
+          guidelines_accepted: false,
+        })
       )
-    })
-  })
+      expect(noGuidelines.status).toBe(400)
 
-  // ===========================================================================
-  // 3. DUPLICATE PENDING REQUEST (MUST RETURN 409)
-  // ===========================================================================
-  describe('Duplicate Pending Request Enforcement', () => {
-    let dupReqId: number
-    const futureDate = new Date(Date.now() + 12 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
-
-    it('Returns 409 when business attempts to send second pending request to same creator', async () => {
-      setTestSessionToken(bizToken)
-
-      // First pending request (should succeed)
-      const req1 = new Request('http://localhost:3000/api/requests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const withDeadline = await createRequestHandler(
+        authedJsonRequest('http://localhost:3000/api/requests', 'POST', bizToken, {
           creator_id: creatorId,
           collab_type: 'paid',
-          offered_amount: 12000,
-          deliverables: '1 Video',
-          message: 'WORKFLOW_TEST',
-          deadline: futureDate,
-        }),
-      })
-      const res1 = await postRequestsHandler(req1)
-      expect(res1.status).toBe(201)
-      const body1 = await res1.json()
-      dupReqId = body1.data.request_id
-      createdRequestIds.push(dupReqId)
-
-      // Second pending request to the SAME creator while first is still pending (MUST FAIL WITH 409)
-      const req2 = new Request('http://localhost:3000/api/requests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          creator_id: creatorId,
-          collab_type: 'paid',
-          offered_amount: 14000,
-          deliverables: '2 Videos',
-          message: 'WORKFLOW_TEST',
-          deadline: futureDate,
-        }),
-      })
-      const res2 = await postRequestsHandler(req2)
-      expect(res2.status).toBe(409)
-      const body2 = await res2.json()
-      expect(body2.success).toBe(false)
-      expect(body2.error).toContain('pending collaboration request already exists')
-
-      // Reject the first request to free up the pair
-      setTestSessionToken(creatorToken)
-      await patchRequestHandler(
-        new Request(`http://localhost:3000/api/requests/${dupReqId}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'reject' }),
-        }),
-        { params: Promise.resolve({ id: String(dupReqId) }) }
+          offered_amount: 10000,
+          terms_text: 'Post within timeline.',
+          items: [{ item_type: 'reel', platform: 'instagram', description: 'Main venue reel' }],
+          guidelines_accepted: true,
+          deadline: futureDateIST(10),
+        })
       )
-    })
-  })
+      expect(withDeadline.status).toBe(400)
 
-  // ===========================================================================
-  // 4. USER READING ANOTHER USER'S REQUEST (MUST GET 404)
-  // ===========================================================================
-  describe('Request Scoping & 404 for Non-Parties', () => {
-    let privateRequestId: number
-    const futureDate = new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
-
-    beforeAll(async () => {
-      setTestSessionToken(bizToken)
-      const req = new Request('http://localhost:3000/api/requests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          creator_id: creatorId,
-          collab_type: 'paid',
-          offered_amount: 11000,
-          deliverables: 'Private Collab',
-          message: 'WORKFLOW_TEST',
-          deadline: futureDate,
-        }),
-      })
-      const res = await postRequestsHandler(req)
-      const body = await res.json()
-      privateRequestId = body.data.request_id
-      createdRequestIds.push(privateRequestId)
-    })
-
-    it('User reading another user request MUST get 404', async () => {
-      // Third-party creator who is NOT part of this request
-      setTestSessionToken(thirdPartyToken)
-
-      const req = new Request(`http://localhost:3000/api/requests/${privateRequestId}`)
-      const res = await getRequestByIdHandler(req, { params: Promise.resolve({ id: String(privateRequestId) }) })
-      expect(res.status).toBe(404)
-      const body = await res.json()
-      expect(body.success).toBe(false)
-      expect(body.error).toContain('Request not found')
-
-      // Clear this request by rejecting it
-      setTestSessionToken(creatorToken)
-      await patchRequestHandler(
-        new Request(`http://localhost:3000/api/requests/${privateRequestId}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'reject' }),
-        }),
-        { params: Promise.resolve({ id: String(privateRequestId) }) }
-      )
-    })
-  })
-
-  // ===========================================================================
-  // 5. SECOND REVIEW PREVENTION (MUST RETURN 409)
-  // ===========================================================================
-  describe('Duplicate Review Prevention', () => {
-    let reviewTargetReqId: number
-    const futureDate = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
-
-    beforeAll(async () => {
-      // Create, accept and complete a request
-      setTestSessionToken(bizToken)
-      const req = new Request('http://localhost:3000/api/requests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          creator_id: creatorId,
-          collab_type: 'paid',
-          offered_amount: 9000,
-          deliverables: 'Review test',
-          message: 'WORKFLOW_TEST',
-          deadline: futureDate,
-        }),
-      })
-      const res = await postRequestsHandler(req)
-      const data = await res.json()
-      reviewTargetReqId = data.data.request_id
-      createdRequestIds.push(reviewTargetReqId)
-
-      // Accept
-      setTestSessionToken(creatorToken)
-      await patchRequestHandler(new Request(`http://localhost:3000/api/requests/${reviewTargetReqId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'accept' }),
-      }), { params: Promise.resolve({ id: String(reviewTargetReqId) }) })
-
-      // Complete
-      setTestSessionToken(bizToken)
-      await patchRequestHandler(new Request(`http://localhost:3000/api/requests/${reviewTargetReqId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'complete' }),
-      }), { params: Promise.resolve({ id: String(reviewTargetReqId) }) })
-
-      // First review from creator
-      setTestSessionToken(creatorToken)
-      await postReviewsHandler(new Request('http://localhost:3000/api/reviews', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          request_id: reviewTargetReqId,
-          rating: 4,
-          comment: 'Good collaboration overall',
-        }),
-      }))
-    })
-
-    it('Attempting a second review on the same request by the same reviewer returns 409', async () => {
-      setTestSessionToken(creatorToken)
-
-      const secondReviewReq = new Request('http://localhost:3000/api/reviews', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          request_id: reviewTargetReqId,
-          rating: 5,
-          comment: 'Trying to review a second time',
-        }),
-      })
-
-      const res = await postReviewsHandler(secondReviewReq)
-      expect(res.status).toBe(409)
-      const body = await res.json()
-      expect(body.success).toBe(false)
-      expect(body.error).toContain('already submitted a review')
-    })
-  })
-
-  // ===========================================================================
-  // 6. BARTER REQUEST WITHOUT AN AMOUNT (ALLOWED)
-  // ===========================================================================
-  describe('Barter Request (Amount = 0 or Omitted)', () => {
-    const futureDate = new Date(Date.now() + 20 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
-
-    it('Barter request with 0 amount is allowed (201 Created)', async () => {
-      setTestSessionToken(bizToken)
-
-      const req = new Request('http://localhost:3000/api/requests', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const noItems = await createRequestHandler(
+        authedJsonRequest('http://localhost:3000/api/requests', 'POST', bizToken, {
           creator_id: creatorId,
           collab_type: 'barter',
           offered_amount: 0,
-          deliverables: '1 Food Tasting Reel',
-          offer_details: 'Complimentary 4-course meal for two in exchange for a Reel',
-          message: 'WORKFLOW_TEST',
-          deadline: futureDate,
+          terms_text: 'Lunch tasting in exchange for coverage.',
+          items: [],
+          guidelines_accepted: true,
+        })
+      )
+      expect(noItems.status).toBe(400)
+
+      const creatorTryingBook = await createRequestHandler(
+        authedJsonRequest('http://localhost:3000/api/requests', 'POST', creatorToken, {
+          creator_id: creatorId,
+          collab_type: 'paid',
+          offered_amount: 10000,
+          terms_text: 'Self booking attempt.',
+          items: [{ item_type: 'reel', platform: 'instagram', description: 'Reel' }],
+          guidelines_accepted: true,
+        })
+      )
+      expect(creatorTryingBook.status).toBe(403)
+    })
+  })
+
+  // ---------------------------------------------------------------------------
+  // 2. Full Managed Campaign Lifecycle: v1 -> Request Changes -> v2 -> Sign -> Deadline -> Submissions -> Revisions -> Complete -> Reviews
+  // ---------------------------------------------------------------------------
+  describe('Full managed campaign lifecycle & state enforcement', () => {
+    it('executes complete two-party negotiation, signing, deadline, deliverables, completion, and review flow', async () => {
+      // A. Business books creator with Agreement v1 (acceptance of guidelines via acceptGuidelines alias)
+      const createRes = await createRequestHandler(
+        authedJsonRequest('http://localhost:3000/api/requests', 'POST', bizToken, {
+          creator_id: creatorId,
+          collab_type: 'paid',
+          offered_amount: 12000,
+          offer_details: 'Weekend dinner + studio fee',
+          message: 'Looking for sunset launch campaign coverage.',
+          terms_text: 'Creator delivers 1 Instagram Reel and 1 Story within deadline.',
+          items: [
+            { item_type: 'reel', platform: 'instagram', description: '60s sunset courtyard reel' },
+            { item_type: 'story', platform: 'instagram', description: '3-frame story tag' },
+          ],
+          acceptGuidelines: true,
+        })
+      )
+      expect(createRes.status).toBe(201)
+      const createBody = await createRes.json()
+      expect(createBody.success).toBe(true)
+      const requestId = Number(createBody.data.request_id)
+      expect(requestId).toBeGreaterThan(0)
+      expect(createBody.data.status).toBe('pending')
+      expect(createBody.data.deadline).toBeNull()
+
+      // B. Inspect GET /api/requests/[id] as creator: v1 proposed, deadline null, contact masked, emails omitted
+      const initialDetailRes = await getRequestDetailHandler(
+        authedGetRequest(`http://localhost:3000/api/requests/${requestId}`, creatorToken),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(initialDetailRes.status).toBe(200)
+      const initialDetail = (await initialDetailRes.json()).data
+      expect(initialDetail.status).toBe('pending')
+      expect(initialDetail.deadline).toBeNull()
+      expect(initialDetail.contact_phone).toBeNull()
+      expect(initialDetail).not.toHaveProperty('business_email')
+      expect(initialDetail.creator_email).toBe('rahul@goaconnect.in')
+      expect(initialDetail.current_agreement.version).toBe(1)
+      expect(initialDetail.current_agreement.status).toBe('proposed')
+      expect(initialDetail.current_agreement.business_signed_at).toBeTruthy()
+      expect(initialDetail.current_agreement.creator_signed_at).toBeNull()
+      expect(initialDetail.items.length).toBe(2)
+      expect(initialDetail.stages.length).toBe(7)
+      expect(initialDetail.timeline.map((e: { event_type: string }) => e.event_type)).toEqual([
+        'request_created',
+        'agreement_proposed',
+      ])
+
+      // Creator notifications should show awaiting signature
+      const creatorNotifBeforeRes = await getNotificationsHandler(
+        authedGetRequest('http://localhost:3000/api/notifications', creatorToken)
+      )
+      expect(creatorNotifBeforeRes.status).toBe(200)
+      const creatorNotifsBefore = (await creatorNotifBeforeRes.json()).data as Array<{
+        type: string
+        request_id: number | null
+      }>
+      expect(
+        creatorNotifsBefore.some(
+          (n) => n.request_id === requestId && n.type === 'agreement_awaiting_signature'
+        )
+      ).toBe(true)
+
+      // Third-party access -> 404 (not leaked)
+      const thirdPartyDetailRes = await getRequestDetailHandler(
+        authedGetRequest(`http://localhost:3000/api/requests/${requestId}`, thirdPartyToken),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(thirdPartyDetailRes.status).toBe(404)
+
+      const thirdPartyTimelineRes = await getTimelineHandler(
+        authedGetRequest(`http://localhost:3000/api/requests/${requestId}/timeline`, thirdPartyToken),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(thirdPartyTimelineRes.status).toBe(404)
+
+      // C. Wrong-party / wrong-state enforcement before signing
+      const bizSignRes = await patchRequestHandler(
+        authedJsonRequest(`http://localhost:3000/api/requests/${requestId}`, 'PATCH', bizToken, {
+          action: 'sign',
         }),
-      })
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(bizSignRes.status).toBe(403)
 
-      const res = await postRequestsHandler(req)
-      expect(res.status).toBe(201)
-      const body = await res.json()
-      expect(body.success).toBe(true)
-      expect(body.data).toHaveProperty('request_id')
+      const earlyDeadlineRes = await setDeadlineHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/deadline`,
+          'POST',
+          bizToken,
+          { deadline: futureDateIST(14) }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(earlyDeadlineRes.status).toBe(409)
 
-      createdRequestIds.push(body.data.request_id)
+      // D. Creator requests changes (empty note -> 400, valid note -> 200)
+      const emptyChangesRes = await requestChangesHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/agreements/request-changes`,
+          'POST',
+          creatorToken,
+          { change_note: '' }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(emptyChangesRes.status).toBe(400)
+
+      const changesRes = await requestChangesHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/agreements/request-changes`,
+          'POST',
+          creatorToken,
+          { change_note: 'Increase payout to 15000 and replace story with YouTube Short' }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(changesRes.status).toBe(200)
+
+      // Cannot sign while status is changes_requested -> 409
+      const signDuringChangesRes = await patchRequestHandler(
+        authedJsonRequest(`http://localhost:3000/api/requests/${requestId}`, 'PATCH', creatorToken, {
+          action: 'sign',
+        }),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(signDuringChangesRes.status).toBe(409)
+
+      // E. Business revises agreement -> creates v2, supersedes v1, updates mirrored request fields
+      const creatorReviseRes = await reviseAgreementHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/agreements`,
+          'POST',
+          creatorToken,
+          {
+            collab_type: 'paid',
+            offered_amount: 99999,
+            terms_text: 'Creator trying to revise',
+            items: [{ item_type: 'reel', platform: 'instagram', description: 'Reel' }],
+          }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(creatorReviseRes.status).toBe(403)
+
+      const reviseRes = await reviseAgreementHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/agreements`,
+          'POST',
+          bizToken,
+          {
+            collab_type: 'paid',
+            offered_amount: 15000,
+            terms_text: 'Updated terms: Rs 15000 paid after both deliverables go live.',
+            items: [
+              { item_type: 'reel', platform: 'instagram', description: '60s courtyard reel' },
+              { item_type: 'video', platform: 'youtube', description: '45s YouTube Short tour' },
+            ],
+          }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(reviseRes.status).toBe(201)
+
+      const agreementsRes = await getAgreementsHandler(
+        authedGetRequest(`http://localhost:3000/api/requests/${requestId}/agreements`, bizToken),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(agreementsRes.status).toBe(200)
+      const agreementsBody = await agreementsRes.json()
+      expect(agreementsBody.data.length).toBe(2)
+      expect(agreementsBody.data[0].version).toBe(2)
+      expect(agreementsBody.data[0].offered_amount).toBe(15000)
+      expect(agreementsBody.data[0].status).toBe('proposed')
+      expect(agreementsBody.data[1].version).toBe(1)
+      expect(agreementsBody.data[1].status).toBe('superseded')
+
+      // F. Creator signs Agreement v2 -> request becomes accepted, hash generated, contact revealed
+      const signRes = await patchRequestHandler(
+        authedJsonRequest(`http://localhost:3000/api/requests/${requestId}`, 'PATCH', creatorToken, {
+          action: 'sign',
+        }),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(signRes.status).toBe(200)
+
+      const signedDetailAsBiz = (
+        await (
+          await getRequestDetailHandler(
+            authedGetRequest(`http://localhost:3000/api/requests/${requestId}`, bizToken),
+            { params: Promise.resolve({ id: String(requestId) }) }
+          )
+        ).json()
+      ).data
+      expect(signedDetailAsBiz).not.toHaveProperty('creator_email')
+
+      const signedDetailRes = await getRequestDetailHandler(
+        authedGetRequest(`http://localhost:3000/api/requests/${requestId}`, creatorToken),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(signedDetailRes.status).toBe(200)
+      const signedDetail = (await signedDetailRes.json()).data
+      expect(signedDetail.status).toBe('accepted')
+      expect(signedDetail.offered_amount).toBe(15000)
+      expect(signedDetail.current_agreement.status).toBe('signed')
+      expect(signedDetail.current_agreement.content_hash).toHaveLength(64)
+      expect(signedDetail.contact_phone).toBeTruthy()
+      expect(signedDetail).not.toHaveProperty('business_email')
+
+      const v2Items = signedDetail.items as Array<{
+        item_id: number
+        item_type: string
+        platform: string
+      }>
+      expect(v2Items.length).toBe(2)
+      const igItem = v2Items.find((i) => i.platform === 'instagram')!
+      const ytItem = v2Items.find((i) => i.platform === 'youtube')!
+
+      // Creator cannot submit before deadline is set -> 409
+      const subBeforeDeadlineRes = await submitDeliverableHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/submissions`,
+          'POST',
+          creatorToken,
+          {
+            item_id: igItem.item_id,
+            post_url: 'https://www.instagram.com/reel/early-attempt/',
+          }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(subBeforeDeadlineRes.status).toBe(409)
+
+      // G. Deadline: creator forbidden (403), past/today rejected (400), business sets future date once (200), repeat fails (409)
+      const creatorDeadlineRes = await setDeadlineHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/deadline`,
+          'POST',
+          creatorToken,
+          { deadline: futureDateIST(14) }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(creatorDeadlineRes.status).toBe(403)
+
+      const pastDeadlineRes = await setDeadlineHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/deadline`,
+          'POST',
+          bizToken,
+          { deadline: futureDateIST(0) }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(pastDeadlineRes.status).toBe(400)
+
+      const chosenDeadline = futureDateIST(14)
+      const setDeadlineRes = await setDeadlineHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/deadline`,
+          'POST',
+          bizToken,
+          { deadline: chosenDeadline }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(setDeadlineRes.status).toBe(200)
+      const deadlineSetBody = await setDeadlineRes.json()
+      expect(deadlineSetBody.data.deadline).toBe(chosenDeadline)
+
+      const secondDeadlineRes = await setDeadlineHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/deadline`,
+          'POST',
+          bizToken,
+          { deadline: futureDateIST(21) }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(secondDeadlineRes.status).toBe(409)
+
+      // H. Deliverable Submissions & Domain Validation & Cross-Campaign URL Uniqueness
+      const badSchemeRes = await submitDeliverableHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/submissions`,
+          'POST',
+          creatorToken,
+          {
+            item_id: igItem.item_id,
+            post_url: 'http://www.instagram.com/reel/not-https/',
+          }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(badSchemeRes.status).toBe(400)
+
+      const wrongPlatformRes = await submitDeliverableHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/submissions`,
+          'POST',
+          creatorToken,
+          {
+            item_id: igItem.item_id,
+            post_url: 'https://www.youtube.com/watch?v=wrongPlatform123',
+          }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(wrongPlatformRes.status).toBe(400)
+
+      const bizSubmitRes = await submitDeliverableHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/submissions`,
+          'POST',
+          bizToken,
+          {
+            item_id: igItem.item_id,
+            post_url: 'https://www.instagram.com/reel/biz-cannot-submit/',
+          }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(bizSubmitRes.status).toBe(403)
+
+      const igUrl = 'https://www.instagram.com/reel/goaconnect-test-reel-v2/'
+      const igSubmitRes = await submitDeliverableHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/submissions`,
+          'POST',
+          creatorToken,
+          {
+            item_id: igItem.item_id,
+            post_url: igUrl,
+          }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(igSubmitRes.status).toBe(201)
+      const igSubId1 = Number((await igSubmitRes.json()).data.submission_id)
+
+      // Duplicate submission for the same active item -> 409
+      const dupItemSubmitRes = await submitDeliverableHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/submissions`,
+          'POST',
+          creatorToken,
+          {
+            item_id: igItem.item_id,
+            post_url: 'https://www.instagram.com/reel/another-reel-url/',
+          }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(dupItemSubmitRes.status).toBe(409)
+
+      // Cancellation blocked once any submission exists ("work has been submitted, raise a dispute instead")
+      const cancelAfterWorkRes = await patchRequestHandler(
+        authedJsonRequest(`http://localhost:3000/api/requests/${requestId}`, 'PATCH', bizToken, {
+          action: 'cancel',
+          reason: 'Trying to cancel after creator uploaded post',
+        }),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(cancelAfterWorkRes.status).toBe(409)
+      const cancelAfterWorkBody = await cancelAfterWorkRes.json()
+      expect(cancelAfterWorkBody.error).toContain('work has been submitted, raise a dispute instead')
+
+      // Partial unique index on post_url prevents reusing active URL in a second campaign (409)
+      const secondReqRes = await createRequestHandler(
+        authedJsonRequest('http://localhost:3000/api/requests', 'POST', secondBizToken, {
+          creator_id: creatorId,
+          collab_type: 'barter',
+          offered_amount: 0,
+          terms_text: 'Separate brunch collaboration',
+          items: [{ item_type: 'reel', platform: 'instagram', description: 'Brunch reel' }],
+          guidelines_accepted: true,
+        })
+      )
+      expect(secondReqRes.status).toBe(201)
+      const secondReqId = Number((await secondReqRes.json()).data.request_id)
+      await patchRequestHandler(
+        authedJsonRequest(`http://localhost:3000/api/requests/${secondReqId}`, 'PATCH', creatorToken, {
+          action: 'sign',
+        }),
+        { params: Promise.resolve({ id: String(secondReqId) }) }
+      )
+      await setDeadlineHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${secondReqId}/deadline`,
+          'POST',
+          secondBizToken,
+          { deadline: futureDateIST(12) }
+        ),
+        { params: Promise.resolve({ id: String(secondReqId) }) }
+      )
+      const secondDetailBody = await (
+        await getRequestDetailHandler(
+          authedGetRequest(`http://localhost:3000/api/requests/${secondReqId}`, creatorToken),
+          { params: Promise.resolve({ id: String(secondReqId) }) }
+        )
+      ).json()
+      const secondIgItemId = Number(secondDetailBody.data.items[0].item_id)
+
+      const dupCrossCampaignUrlRes = await submitDeliverableHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${secondReqId}/submissions`,
+          'POST',
+          creatorToken,
+          {
+            item_id: secondIgItemId,
+            post_url: igUrl,
+          }
+        ),
+        { params: Promise.resolve({ id: String(secondReqId) }) }
+      )
+      expect(dupCrossCampaignUrlRes.status).toBe(409)
+
+      // Cancel second campaign cleanly (no submissions exist there) -> 200 after testing reason requirement (400)
+      const cancelNoReasonRes = await patchRequestHandler(
+        authedJsonRequest(`http://localhost:3000/api/requests/${secondReqId}`, 'PATCH', secondBizToken, {
+          action: 'cancel',
+        }),
+        { params: Promise.resolve({ id: String(secondReqId) }) }
+      )
+      expect(cancelNoReasonRes.status).toBe(400)
+
+      const cancelValidRes = await patchRequestHandler(
+        authedJsonRequest(`http://localhost:3000/api/requests/${secondReqId}`, 'PATCH', secondBizToken, {
+          action: 'cancel',
+          reason: 'Schedule conflict prior to filming',
+        }),
+        { params: Promise.resolve({ id: String(secondReqId) }) }
+      )
+      expect(cancelValidRes.status).toBe(200)
+      const cancelledDetail = (
+        await (
+          await getRequestDetailHandler(
+            authedGetRequest(`http://localhost:3000/api/requests/${secondReqId}`, creatorToken),
+            { params: Promise.resolve({ id: String(secondReqId) }) }
+          )
+        ).json()
+      ).data
+      expect(cancelledDetail.status).toBe('cancelled')
+      expect(cancelledDetail.contact_phone).toBeNull()
+
+      // I. Business reviews item 1 -> revision_requested (requires note), creator resubmits SAME URL, then approve both
+      const creatorReviewAttempt = await reviewSubmissionHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/submissions/${igSubId1}`,
+          'PATCH',
+          creatorToken,
+          { decision: 'approve' }
+        ),
+        { params: Promise.resolve({ id: String(requestId), submissionId: String(igSubId1) }) }
+      )
+      expect(creatorReviewAttempt.status).toBe(403)
+
+      const revNoNoteRes = await reviewSubmissionHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/submissions/${igSubId1}`,
+          'PATCH',
+          bizToken,
+          { decision: 'revision_requested' }
+        ),
+        { params: Promise.resolve({ id: String(requestId), submissionId: String(igSubId1) }) }
+      )
+      expect(revNoNoteRes.status).toBe(400)
+
+      const revReqRes = await reviewSubmissionHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/submissions/${igSubId1}`,
+          'PATCH',
+          bizToken,
+          {
+            decision: 'revision_requested',
+            note: 'Please add venue tag @palmeirabistro in the caption.',
+          }
+        ),
+        { params: Promise.resolve({ id: String(requestId), submissionId: String(igSubId1) }) }
+      )
+      expect(revReqRes.status).toBe(200)
+
+      // Creator can resubmit the exact same URL after revision_requested!
+      const igResubmitRes = await submitDeliverableHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/submissions`,
+          'POST',
+          creatorToken,
+          {
+            item_id: igItem.item_id,
+            post_url: igUrl,
+          }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(igResubmitRes.status).toBe(201)
+      const igSubId2 = Number((await igResubmitRes.json()).data.submission_id)
+      expect(igSubId2).not.toBe(igSubId1)
+
+      // Also submit YouTube item 2
+      const ytSubmitRes = await submitDeliverableHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/submissions`,
+          'POST',
+          creatorToken,
+          {
+            item_id: ytItem.item_id,
+            post_url: 'https://youtu.be/goaSunsetTour1',
+          }
+        ),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(ytSubmitRes.status).toBe(201)
+      const ytSubId = Number((await ytSubmitRes.json()).data.submission_id)
+
+      // Approve item 1 -> still cannot complete campaign while item 2 is unapproved (409)
+      const approveIgRes = await reviewSubmissionHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/submissions/${igSubId2}`,
+          'PATCH',
+          bizToken,
+          { decision: 'approve', note: 'Caption updated cleanly' }
+        ),
+        { params: Promise.resolve({ id: String(requestId), submissionId: String(igSubId2) }) }
+      )
+      expect(approveIgRes.status).toBe(200)
+
+      const incompleteCompleteRes = await patchRequestHandler(
+        authedJsonRequest(`http://localhost:3000/api/requests/${requestId}`, 'PATCH', bizToken, {
+          action: 'complete',
+        }),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(incompleteCompleteRes.status).toBe(409)
+
+      // Approve item 2
+      const approveYtRes = await reviewSubmissionHandler(
+        authedJsonRequest(
+          `http://localhost:3000/api/requests/${requestId}/submissions/${ytSubId}`,
+          'PATCH',
+          bizToken,
+          { decision: 'approve' }
+        ),
+        { params: Promise.resolve({ id: String(requestId), submissionId: String(ytSubId) }) }
+      )
+      expect(approveYtRes.status).toBe(200)
+
+      // Verify GET /api/requests/[id]/submissions shows all items + submissions
+      const subsListRes = await getSubmissionsHandler(
+        authedGetRequest(`http://localhost:3000/api/requests/${requestId}/submissions`, creatorToken),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(subsListRes.status).toBe(200)
+      const subsListBody = await subsListRes.json()
+      expect(subsListBody.data.items.length).toBe(2)
+
+      // J. Creator cannot complete -> 403; Business completes -> 200
+      const creatorCompleteRes = await patchRequestHandler(
+        authedJsonRequest(`http://localhost:3000/api/requests/${requestId}`, 'PATCH', creatorToken, {
+          action: 'complete',
+        }),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(creatorCompleteRes.status).toBe(403)
+
+      const bizCompleteRes = await patchRequestHandler(
+        authedJsonRequest(`http://localhost:3000/api/requests/${requestId}`, 'PATCH', bizToken, {
+          action: 'complete',
+        }),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(bizCompleteRes.status).toBe(200)
+
+      // Check final timeline & list endpoint
+      const timelineRes = await getTimelineHandler(
+        authedGetRequest(`http://localhost:3000/api/requests/${requestId}/timeline`, bizToken),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(timelineRes.status).toBe(200)
+      const timelineBody = await timelineRes.json()
+      const eventTypes = timelineBody.data.events.map((e: { event_type: string }) => e.event_type)
+      expect(eventTypes).toEqual([
+        'request_created',
+        'agreement_proposed',
+        'agreement_changes_requested',
+        'agreement_revised',
+        'agreement_signed',
+        'request_accepted',
+        'deadline_set',
+        'deliverable_submitted',
+        'deliverable_revision_requested',
+        'deliverable_submitted',
+        'deliverable_submitted',
+        'deliverable_approved',
+        'deliverable_approved',
+        'campaign_completed',
+      ])
+
+      const listRes = await listRequestsHandler(
+        authedGetRequest(`http://localhost:3000/api/requests?status=completed`, creatorToken)
+      )
+      expect(listRes.status).toBe(200)
+      const listRows = (await listRes.json()).data as Array<{
+        request_id: number
+        contact_phone: string | null
+        approved_items: number
+      }>
+      const listed = listRows.find((r) => r.request_id === requestId)
+      expect(listed).toBeDefined()
+      expect(listed!.contact_phone).toBeTruthy()
+      expect(listed!.approved_items).toBe(2)
+
+      // K. Mutual reviews succeed on completed campaign
+      const bizReviewRes = await createReviewHandler(
+        authedJsonRequest('http://localhost:3000/api/reviews', 'POST', bizToken, {
+          request_id: requestId,
+          rating: 5,
+          comment: 'Delivered polished reel and YouTube Short cleanly on schedule.',
+        })
+      )
+      expect(bizReviewRes.status).toBe(201)
+
+      const creatorReviewRes = await createReviewHandler(
+        authedJsonRequest('http://localhost:3000/api/reviews', 'POST', creatorToken, {
+          request_id: requestId,
+          rating: 5,
+          comment: 'Smooth negotiation and prompt approvals.',
+        })
+      )
+      expect(creatorReviewRes.status).toBe(201)
     })
-  })
 
-  // ===========================================================================
-  // 7. SHORTLIST MANAGEMENT (GET, PUT, DELETE)
-  // ===========================================================================
-  describe('Shortlist Management', () => {
-    it('Business can shortlist creator via PUT /api/shortlist/[creatorId]', async () => {
-      setTestSessionToken(bizToken)
+    it('supports creator rejection of pending agreement and hides contact phone', async () => {
+      const createRes = await createRequestHandler(
+        authedJsonRequest('http://localhost:3000/api/requests', 'POST', secondBizToken, {
+          creator_id: creatorId,
+          collab_type: 'hybrid',
+          offered_amount: 5000,
+          offer_details: 'Rs 5000 + complimentary spa pass',
+          terms_text: 'Standard hybrid deliverable terms.',
+          items: [{ item_type: 'post', platform: 'instagram', description: 'Carousel review post' }],
+          guidelines_accepted: true,
+        })
+      )
+      expect(createRes.status).toBe(201)
+      const requestId = Number((await createRes.json()).data.request_id)
 
-      const req = new Request(`http://localhost:3000/api/shortlist/${creatorId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ note: 'WORKFLOW_TEST_NOTE' }),
-      })
+      const bizRejectRes = await patchRequestHandler(
+        authedJsonRequest(`http://localhost:3000/api/requests/${requestId}`, 'PATCH', secondBizToken, {
+          action: 'reject',
+        }),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(bizRejectRes.status).toBe(403)
 
-      const res = await putShortlistHandler(req, { params: Promise.resolve({ creatorId: String(creatorId) }) })
-      expect(res.status).toBe(200)
-      const body = await res.json()
-      expect(body.success).toBe(true)
-    })
+      const creatorRejectRes = await patchRequestHandler(
+        authedJsonRequest(`http://localhost:3000/api/requests/${requestId}`, 'PATCH', creatorToken, {
+          action: 'reject',
+          note: 'Dates conflict with travel',
+        }),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(creatorRejectRes.status).toBe(200)
 
-    it('Business can view shortlisted creators (GET /api/shortlist)', async () => {
-      setTestSessionToken(bizToken)
+      // Cannot sign after rejection -> 409
+      const signRejectedRes = await patchRequestHandler(
+        authedJsonRequest(`http://localhost:3000/api/requests/${requestId}`, 'PATCH', creatorToken, {
+          action: 'sign',
+        }),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(signRejectedRes.status).toBe(409)
 
-      const req = new Request('http://localhost:3000/api/shortlist')
-      const res = await getShortlistHandler(req)
-      expect(res.status).toBe(200)
-      const body = await res.json()
-      expect(body.success).toBe(true)
-      expect(Array.isArray(body.data)).toBe(true)
-      const found = body.data.find((s: { creator_id: number }) => s.creator_id === creatorId)
-      expect(found).toBeDefined()
-      expect(found.note).toBe('WORKFLOW_TEST_NOTE')
-    })
-
-    it('Business can remove creator from shortlist (DELETE /api/shortlist/[creatorId])', async () => {
-      setTestSessionToken(bizToken)
-
-      const req = new Request(`http://localhost:3000/api/shortlist/${creatorId}`, {
-        method: 'DELETE',
-      })
-
-      const res = await deleteShortlistHandler(req, { params: Promise.resolve({ creatorId: String(creatorId) }) })
-      expect(res.status).toBe(200)
-      const body = await res.json()
-      expect(body.success).toBe(true)
-
-      // Verify removal
-      const checkRes = await query('SELECT * FROM shortlists WHERE business_id = $1 AND creator_id = $2', [bizId, creatorId])
-      expect(checkRes.rows.length).toBe(0)
-    })
-  })
-
-  // ===========================================================================
-  // 8. COMPUTED NOTIFICATIONS FEED
-  // ===========================================================================
-  describe('Computed Notifications Feed (GET & PATCH /api/notifications)', () => {
-    it('Creator receives computed notifications feed without a notifications table', async () => {
-      setTestSessionToken(creatorToken)
-
-      const res = await getNotificationsHandler(new Request('http://localhost:3000/api/notifications'))
-      expect(res.status).toBe(200)
-      const body = await res.json()
-      expect(body.success).toBe(true)
-      expect(Array.isArray(body.data)).toBe(true)
-      if (body.data.length > 0) {
-        expect(body.data[0]).toHaveProperty('id')
-        expect(body.data[0]).toHaveProperty('type')
-        expect(body.data[0]).toHaveProperty('title')
-        expect(body.data[0]).toHaveProperty('message')
-      }
-    })
-
-    it('Mark as read is a harmless no-op returning success', async () => {
-      const res = await patchNotificationsHandler()
-      expect(res.status).toBe(200)
-      const body = await res.json()
-      expect(body.success).toBe(true)
+      const detailRes = await getRequestDetailHandler(
+        authedGetRequest(`http://localhost:3000/api/requests/${requestId}`, creatorToken),
+        { params: Promise.resolve({ id: String(requestId) }) }
+      )
+      expect(detailRes.status).toBe(200)
+      const detail = (await detailRes.json()).data
+      expect(detail.status).toBe('rejected')
+      expect(detail.contact_phone).toBeNull()
     })
   })
 })

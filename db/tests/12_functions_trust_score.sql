@@ -24,7 +24,7 @@ BEGIN
   SELECT category_id INTO v_cat FROM categories LIMIT 1;
 
   -- 1. Incomplete creator profile
-  INSERT INTO users (email, password_hash, role) VALUES ('score_tester@test.com', 'h', 'creator') RETURNING user_id INTO v_uid;
+  INSERT INTO users (email, password_hash, role, terms_accepted_at) VALUES ('score_tester@test.com', 'h', 'creator', now()) RETURNING user_id INTO v_uid;
   INSERT INTO creators (user_id, location_id, full_name, bio) VALUES (v_uid, v_loc, 'Al', '') RETURNING creator_id INTO v_cid;
 
   v_score1 := fn_trust_score(v_uid);
@@ -74,9 +74,6 @@ BEGIN
     INSERT INTO test_results (test_name, status, message)
     VALUES ('fn_trust_score: social & metrics increase score', 'FAIL', 'Score expected to be higher: ' || v_score3);
   END IF;
-
-  -- Cleanup
-  DELETE FROM users WHERE email LIKE '%@test.com';
 END $test$;
 
 SELECT status, test_name, message FROM test_results ORDER BY id;

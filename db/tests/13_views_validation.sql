@@ -1,5 +1,5 @@
 -- Test File: 13_views_validation.sql
--- Description: Verifies that all 9 reporting views execute successfully and yield valid schema
+-- Description: Verifies that all 11 reporting and workflow views execute successfully
 
 CREATE TEMP TABLE IF NOT EXISTS test_results (
   id SERIAL PRIMARY KEY,
@@ -102,7 +102,26 @@ BEGIN
     INSERT INTO test_results (test_name, status, message)
     VALUES ('view: v_admin_kpis', 'FAIL', SQLERRM);
   END;
+
+  -- 10. v_user_standing
+  BEGIN
+    SELECT count(*) INTO v_count FROM v_user_standing;
+    INSERT INTO test_results (test_name, status, message)
+    VALUES ('view: v_user_standing', 'PASS', 'Query executed successfully');
+  EXCEPTION WHEN OTHERS THEN
+    INSERT INTO test_results (test_name, status, message)
+    VALUES ('view: v_user_standing', 'FAIL', SQLERRM);
+  END;
+
+  -- 11. v_campaign_progress
+  BEGIN
+    SELECT count(*) INTO v_count FROM v_campaign_progress;
+    INSERT INTO test_results (test_name, status, message)
+    VALUES ('view: v_campaign_progress', 'PASS', 'Query executed successfully');
+  EXCEPTION WHEN OTHERS THEN
+    INSERT INTO test_results (test_name, status, message)
+    VALUES ('view: v_campaign_progress', 'FAIL', SQLERRM);
+  END;
 END $test$;
 
 SELECT status, test_name, message FROM test_results ORDER BY id;
-
